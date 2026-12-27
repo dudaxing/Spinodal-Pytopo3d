@@ -175,8 +175,27 @@ def run(args):
 
     fea = SpinodalFEA(nelx, nely, nelz, F, freedofs0, H, Hs,
                       spinodal_class="columnar", use_pardiso=not args.no_pardiso,
-                      use_gpu=args.use_gpu)
+                      use_gpu=args.use_gpu, cg_tol=args.cg_tol)
     print(f"[solver] {fea.solver_name}")
+
+    if args.fig5 and opt_mode in ("mma", "oc"):
+        # MMA/OC converge each p-stage much faster than legacy AL; allocate ~58%
+        # of iterations to p-continuation [1, 1.5, 2, 2.5, 3] and ~42% to
+        # multiplicative beta -> 25 so BOTH f0 and spinodal reach crisp M_nd < 1%.
+        n_cont = int(0.58 * args.maxiter)
+        w_p = np.array([0.30, 0.22, 0.22, 0.13, 0.13])
+        fig5_p_iters = tuple(max(8, int(round(n_cont * w))) for w in w_p)
+        n_beta = max(30, args.maxiter - sum(fig5_p_iters))
+        fig5_beta_add = 0.0
+        fig5_beta_growth = 1.65
+        fig5_beta_period = max(10, n_beta // 8)
+        fig5_ang_end = sum(fig5_p_iters)
+    else:
+        fig5_p_iters = (150, 100, 100, 50, 50)
+        fig5_beta_add = 0.5
+        fig5_beta_growth = 1.25
+        fig5_beta_period = 15
+        fig5_ang_end = 150
 
     # ---- baseline f0 (skippable) ----
     if args.no_baseline:
@@ -191,15 +210,18 @@ def run(args):
         opt0 = OptOptions(
             volfrac=args.volfrac, rho_min=1.0, rho_max=1.0, optimize_density=False,
             move_z=0.05, move_frac=0.0, move_angle=0.0, Emin=Emin, angle_subiters=0,
-            penal_steps=(1.0, 1.5, 2.0, 2.5, 3.0), penal_iters=(150, 100, 100, 50, 50),
-            beta0=beta0, beta_add=0.5, beta_period=15, beta_max=25.0,
+            penal_steps=(1.0, 1.5, 2.0, 2.5, 3.0), penal_iters=fig5_p_iters,
+            beta0=beta0, beta_add=fig5_beta_add, beta_growth=fig5_beta_growth,
+            beta_period=fig5_beta_period, beta_max=25.0,
             optimizer=opt_mode, use_so3=False,
             si_schedule=si, scale_dg=not args.no_scale_dg, cont_tol=cont_tol,
             passive_z=passive_z, passive_frac_value=1.0 if passive_z.any() else None,
             max_iter=args.maxiter, verbose=False,
         )
-        f0 = optimize(fea, opt0)["c"]
-        print(f"\n[baseline] f0 = {f0:.6e}\n")
+        res0 = optimize(fea, opt0)
+        f0 = res0["c"]
+        print(f"\n[baseline] f0 = {f0:.6e} | vol = {res0['vol']:.5f} | "
+              f"M_nd = {100*_grayness_mnd(res0['rho_bar']):.2f}%\n")
     else:
         print("=" * 60, "\n[baseline] standard solid-isotropic SIMP\n", "=" * 60, sep="")
         xPhys0, f0 = simp_topopt(nelx, nely, nelz, args.volfrac, args.penal, H, Hs,
@@ -217,11 +239,14 @@ def run(args):
                 volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
                 optimize_density=(case == "truss"),
                 move_z=0.05, move_frac=0.05, move_angle=0.25, Emin=Emin,
-                penal_steps=(1.0, 1.5, 2.0, 2.5, 3.0), penal_iters=(150, 100, 100, 50, 50),
-                beta0=beta0, beta_add=0.5, beta_period=15, beta_max=25.0,
+                penal_steps=(1.0, 1.5, 2.0, 2.5, 3.0), penal_iters=fig5_p_iters,
+                beta0=beta0, beta_add=fig5_beta_add, beta_growth=fig5_beta_growth,
+                beta_period=fig5_beta_period, beta_max=25.0,
                 optimizer=opt_mode, use_so3=use_so3,
                 si_schedule=si, scale_dg=not args.no_scale_dg, cont_tol=cont_tol,
-                angle_subiters=30, angle_period=25, angle_phase_iter=150,
+                angle_subiters=(args.angle_subiters if args.angle_subiters is not None
+                                else (20 if opt_mode in ("mma", "oc") else 30)),
+                angle_period=25, angle_phase_iter=fig5_ang_end,
                 init_orient_from_stress=args.init_orient_from_stress,
                 passive_z=passive_z, passive_frac_value=passive_frac_value,
                 max_iter=args.maxiter,
@@ -412,6 +437,9 @@ def build_argparser():
     p.add_argument("--no-baseline", action="store_true",
                    help="skip the solid-SIMP baseline (f/f0=NaN); saves time on large meshes")
     p.add_argument("--use-gpu", action="store_true", help="GPU CG solve (cupy/RTX)")
+    p.add_argument("--cg-tol", type=float, default=1e-8, help="GPU CG relative residual tolerance")
+    p.add_argument("--angle-subiters", type=int, default=None,
+                   help="override periodic orientation sub-iterations (default: 20 MMA/OC, 30 AL)")
     p.add_argument("--stl", action="store_true", help="export STL of each design")
     p.add_argument("--vtk", action="store_true", help="export VTK (density + orientation)")
     return p

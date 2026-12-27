@@ -121,13 +121,53 @@ def run(args):
     else:
         raise ValueError(f"Unsupported problem: {args.problem}")
 
-    rmin = args.rmin if args.rmin > 0 else max(1.5, nx / 24.0)
+    if args.fig5:
+        rmin = nx / 36.0
+        p_steps = (1.0, 1.5, 2.0, 2.5, 3.0)
+        n_cont = int(0.58 * args.maxiter)
+        w_p = np.array([0.30, 0.22, 0.22, 0.13, 0.13])
+        p_iters = tuple(max(8, int(round(n_cont * w))) for w in w_p)
+        n_beta = max(30, args.maxiter - sum(p_iters))
+        beta_period = max(10, n_beta // 8)
+        base_kw = dict(
+            volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
+            optimize_density=not args.fixed_density,
+            filter_theta=not args.no_filter_theta,
+            move_z=0.05, move_frac=0.05, move_theta_deg=args.move_theta,
+            move_angle=0.25, Emin=1e-4,
+            penal_steps=p_steps, penal_iters=p_iters,
+            beta0=1.0, beta_add=0.0, beta_growth=1.65, beta_period=beta_period, beta_max=25.0,
+            angle_subiters=args.angle_subiters if args.angle_subiters is not None else 20,
+            angle_period=25, angle_phase_iter=sum(p_iters),
+            max_iter=args.maxiter, verbose=True, log_every=20,
+        )
+    else:
+        rmin = args.rmin if args.rmin > 0 else max(1.5, nx / 24.0)
+        p_steps = (1.0, 1.5, 2.0, 2.5, 3.0)
+        n_cont = int(0.55 * args.maxiter)
+        w_p = np.array([0.28, 0.22, 0.22, 0.14, 0.14])
+        p_iters = tuple(max(5, int(round(n_cont * w))) for w in w_p)
+        n_beta = max(20, args.maxiter - sum(p_iters))
+        beta_period = max(8, n_beta // 5)
+        base_kw = dict(
+            volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
+            optimize_density=not args.fixed_density,
+            filter_theta=not args.no_filter_theta,
+            move_z=0.08, move_frac=0.05, move_theta_deg=args.move_theta,
+            move_angle=0.25, Emin=1e-4,
+            penal_steps=p_steps, penal_iters=p_iters,
+            beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
+            angle_subiters=10, angle_period=25, angle_phase_iter=sum(p_iters),
+            max_iter=args.maxiter, verbose=True, log_every=20,
+        )
+
     H, Hs = build_filter_fast(nx, ny, nz, rmin, mirror_y0=mirror_y0, mirror_x0=mirror_x0)
     fea = ContinuousSpinodoidFEA(
         nx, ny, nz, F, free, H, Hs,
         surrogate=args.surrogate or DEFAULT_SURROGATE_PATH,
         use_pardiso=not args.no_pardiso,
         use_gpu=args.use_gpu,
+        cg_tol=args.cg_tol,
     )
     if fea.n_lc > 1:
         from spinodal_pytopo3d.spinodal_fea import SpinodalParams
@@ -135,27 +175,8 @@ def run(args):
         w_bal = fea.balance_load_weights(z_bal, SpinodalParams(penal=1.0, beta=1.0, eta=0.5, Emin=1e-4))
         print(f"[multi-lc] balanced {fea.n_lc} loadcases (50/50 initial strain energy), weights={w_bal}",
               flush=True)
-    print(f"[cont] problem={args.problem} ({nx}x{ny}x{nz}, sym={sym}, n_lc={fea.n_lc}), vol={args.volfrac}, "
-          f"rmin={rmin:.2f}, solver={fea.solver_name}", flush=True)
-
-    p_steps = (1.0, 1.5, 2.0, 2.5, 3.0)
-    n_cont = int(0.55 * args.maxiter)
-    w_p = np.array([0.28, 0.22, 0.22, 0.14, 0.14])
-    p_iters = tuple(max(5, int(round(n_cont * w))) for w in w_p)
-    n_beta = max(20, args.maxiter - sum(p_iters))
-    beta_period = max(8, n_beta // 5)
-
-    base_kw = dict(
-        volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
-        optimize_density=not args.fixed_density,
-        filter_theta=not args.no_filter_theta,
-        move_z=0.08, move_frac=0.05, move_theta_deg=args.move_theta,
-        move_angle=0.25, Emin=1e-4,
-        penal_steps=p_steps, penal_iters=p_iters,
-        beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
-        angle_subiters=10, angle_period=25, angle_phase_iter=sum(p_iters),
-        max_iter=args.maxiter, verbose=True, log_every=20,
-    )
+    print(f"[cont] problem={args.problem} ({nx}x{ny}x{nz}, sym={sym}, n_lc={fea.n_lc}, fig5={args.fig5}), "
+          f"vol={args.volfrac}, rmin={rmin:.2f}, solver={fea.solver_name}", flush=True)
 
     if args.no_baseline:
         f0 = float("nan")
@@ -277,11 +298,15 @@ def build_argparser():
                    help="run isotropic, columnar, lamellar, and continuous side-by-side")
     p.add_argument("--move-theta", type=float, default=8.0, help="deg/iter move limit for theta_k")
     p.add_argument("--fixed-density", action="store_true", help="pin Frac=rho_min (shell mode)")
+    p.add_argument("--fig5", action="store_true",
+                   help="faithful Adv.Mater.2022 Fig.5 schedule (rmin=nelx/36, p=[1..3] over [150,100,100,50,50], additive beta->25)")
     p.add_argument("--no-filter-theta", action="store_true")
     p.add_argument("--surrogate", default=None)
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--no-pardiso", action="store_true")
     p.add_argument("--use-gpu", action="store_true")
+    p.add_argument("--cg-tol", type=float, default=1e-8, help="GPU CG relative residual tolerance")
+    p.add_argument("--angle-subiters", type=int, default=None, help="override periodic SO(3) sub-iterations")
     p.add_argument("--save-stl", action="store_true", help="export printable binary STL of continuous design")
     p.add_argument("--slice-dir", default=None, help="directory to write 1-bit PNG print slices")
     p.add_argument("--spc", type=int, default=5, help="samples per coarse cell for STL/slice embedding")

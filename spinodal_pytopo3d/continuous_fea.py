@@ -164,8 +164,9 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         D_iso = isotropic_D(1.0, nu)
         D_all = E_simp[:, None, None] * D_iso[None, :, :]
         elem_vals = (D_all.reshape(self.nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = 0.0
-        np.add.at(self.Kff.data, self._dup_r, elem_vals[self._active])
+        self.Kff.data[:] = np.bincount(
+            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+        )
         fd = self.freedofs0
         Uf = self._solve_multi_free(self.F_multi[fd, :])
         c_init = np.sum(self.F_multi[fd, :] * Uf, axis=0)
@@ -186,8 +187,9 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         D_iso = isotropic_D(1.0, nu)
         D_all = E_simp[:, None, None] * D_iso[None, :, :]
         elem_vals = (D_all.reshape(self.nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = 0.0
-        np.add.at(self.Kff.data, self._dup_r, elem_vals[self._active])
+        self.Kff.data[:] = np.bincount(
+            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+        )
         fd = self.freedofs0
         U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
         U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
@@ -263,8 +265,9 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         D_all = E_simp[:, None, None] * NchN
 
         elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = 0.0
-        np.add.at(self.Kff.data, self._dup_r, elem_vals[self._active])
+        self.Kff.data[:] = np.bincount(
+            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+        )
         fd = self.freedofs0
         U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
         U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
@@ -335,8 +338,9 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         D_iso = isotropic_D(1.0, nu)
         D_all = E_simp[:, None, None] * D_iso[None, :, :]
         elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = 0.0
-        np.add.at(self.Kff.data, self._dup_r, elem_vals[self._active])
+        self.Kff.data[:] = np.bincount(
+            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+        )
         fd = self.freedofs0
         U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
         U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
@@ -380,6 +384,7 @@ class ContinuousOptOptions:
     penal_iters: tuple = (30, 25, 25, 15, 15)
     beta0: float = 1.0
     beta_growth: float = 2.0
+    beta_add: float = 0.0              # >0: additive beta step (paper Fig. 5); else multiplicative
     beta_period: int = 18
     beta_max: float = 25.0
     init_orient_from_stress: bool = True
@@ -439,7 +444,10 @@ def optimize_solid_baseline_mma(fea: ContinuousSpinodoidFEA, opt: ContinuousOptO
                     mma.reset_asymptotes()
             params.penal = opt.penal_steps[min(cont_k, len(opt.penal_steps) - 1)]
         if beta_start is not None and it > beta_start and (it - beta_start) % opt.beta_period == 0:
-            params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
+            if opt.beta_add > 0:
+                params.beta = min(params.beta + opt.beta_add, opt.beta_max)
+            else:
+                params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
         out = fea.analyze_solid_isotropic(z, params)
         c, vol = out["c"], out["vol"]
         if obj0 is None:
@@ -537,7 +545,10 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
             params.penal = opt.penal_steps[min(cont_k, len(opt.penal_steps) - 1)]
 
         if beta_start is not None and it > beta_start and (it - beta_start) % opt.beta_period == 0:
-            params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
+            if opt.beta_add > 0:
+                params.beta = min(params.beta + opt.beta_add, opt.beta_max)
+            else:
+                params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
 
         # Dedicated SO(3) orientation alignment sub-iterations
         if (opt.angle_subiters > 0 and opt.move_angle > 0
