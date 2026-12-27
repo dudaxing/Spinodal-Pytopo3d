@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "PyTopo3D-main"
 from pytopo3d.utils.assembly import build_edof  # noqa: E402
 
 from . import spinodal_material as sm
-from .fea_element import element_B_integrated
+from .fea_element import element_B_integrated, isotropic_D
 from .interpolation import macro_interpolation
 
 
@@ -150,10 +150,41 @@ class SpinodalFEA:
         self._x_prev = x
         return cp.asnumpy(x)
 
+    def reset_gpu_warmstart(self):
+        """Clear GPU CG warm-start vector (e.g. when switching design cases)."""
+        if self._gpu:
+            self._x_prev = None
+
     def _solve_free(self, b):
         if self._gpu:
             return self._solve_free_gpu(b)
         return self._solver(self.Kff, b)
+
+    def isotropic_principal_frame(self, z, params: SpinodalParams, nu: float = 0.3) -> np.ndarray:
+        """Solve ONE isotropic FEA step and return per-element SO(3) principal-stress
+        frames U0:(nele,3,3) with U0[:,:,2] aligned to the major principal stress.
+
+        Unlike seeding from an unrotated columnar solve (which biases the strain
+        field with 11.5x vertical stiffness along global z), an isotropic solve
+        yields unbiased principal stress/strain load paths.
+        """
+        rho_tilde = self.filter_fwd(z)
+        E_simp, _, _, _ = macro_interpolation(
+            rho_tilde, params.penal, params.beta, params.eta, params.Emin
+        )
+        D_iso = isotropic_D(1.0, nu)
+        D_all = E_simp[:, None, None] * D_iso[None, :, :]
+        elem_vals = (D_all.reshape(self.nele, 36) @ self.Mmat).ravel()
+        self.Kff.data[:] = 0.0
+        np.add.at(self.Kff.data, self._dup_r, elem_vals[self._active])
+        fd = self.freedofs0
+        U = np.zeros(self.ndof)
+        U[fd] = self._solve_free(self.F[fd])
+        Ue = U[self.edof0]
+        eps = np.einsum("gsd,ed->egs", self.B_int, Ue, optimize=True)
+        eps_avg = eps.mean(axis=1)                       # scaled by sqrt(detJ), const > 0
+        sigma_avg = eps_avg @ D_iso.T                    # isotropic stress (principal axes match strain)
+        return sm.principal_frame_from_voigt(sigma_avg, is_strain=False)
 
     def macro_material_cache(self, z, Frac, params: SpinodalParams):
         """Precompute the z/Frac-dependent fields (frozen during angle sub-iters)."""
@@ -174,14 +205,17 @@ class SpinodalFEA:
 
     # ---- main routine -----------------------------------------------------
     def analyze(self, z, Frac, alpha, beta, gamma, params: SpinodalParams,
-                cache=None, return_strain=False) -> Dict:
+                cache=None, return_strain=False, U_rot=None) -> Dict:
         nele = self.nele
         # (4) reuse frozen z/Frac-dependent fields when provided (angle sub-iters)
         if cache is None:
             cache = self.macro_material_cache(z, Frac, params)
         E_simp, dE_drt, rho_bar, d_rho_bar, CH, dCH = cache
 
-        N, dNa, dNb, dNg = sm.rotation_voigt(alpha, beta, gamma)      # (nele,6,6)
+        if U_rot is not None:
+            N, dN0, dN1, dN2 = sm.rotation_voigt_from_U(U_rot)        # so(3) tangent derivs
+        else:
+            N, dN0, dN1, dN2 = sm.rotation_voigt(alpha, beta, gamma)   # Euler derivs
 
         # rotated homogenized tensor  N^T CH N  (before macro SIMP scaling)
         NchN = np.einsum("eki,ekl,elj->eij", N, CH, N, optimize=True)
@@ -213,7 +247,7 @@ class SpinodalFEA:
             dNeps = np.einsum("eik,egk->egi", dN, eps, optimize=True)
             return -E_simp * 2.0 * np.einsum("egi,eij,egj->e", dNeps, CH, Neps, optimize=True)
 
-        dc_da, dc_db, dc_dg = ang_sens(dNa), ang_sens(dNb), ang_sens(dNg)
+        s0, s1, s2 = ang_sens(dN0), ang_sens(dN1), ang_sens(dN2)
 
         # volume constraint (presence x spinodal density)
         V = rho_bar * Frac
@@ -223,11 +257,17 @@ class SpinodalFEA:
 
         result = dict(
             U=U, c=c, vol=vol, rho_bar=rho_bar, E_simp=E_simp, V=V,
-            dc_dz=dc_dz, dc_dFrac=dc_dFrac, dc_da=dc_da, dc_db=dc_db, dc_dg=dc_dg,
+            dc_dz=dc_dz, dc_dFrac=dc_dFrac,
             dvol_dz=dvol_dz, dvol_dFrac=dvol_dFrac,
         )
+        if U_rot is not None:
+            result["dc_domega"] = np.column_stack([s0, s1, s2])
+        else:
+            result["dc_da"] = s0
+            result["dc_db"] = s1
+            result["dc_dg"] = s2
         if return_strain:
             # element-averaged engineering-Voigt strain (nele,6) over 8 Gauss
-            # points, for principal-direction orientation seeding.
+            # points (scaled by constant sqrt(detJ)), for diagnostics/seeding.
             result["eps_avg"] = eps.mean(axis=1)
         return result

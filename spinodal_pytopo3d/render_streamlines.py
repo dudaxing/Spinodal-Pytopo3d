@@ -18,7 +18,6 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import pyvista as pv
 
 from spinodal_pytopo3d import spinodal_material as sm
 from spinodal_pytopo3d.export import _to_3d
@@ -55,6 +54,20 @@ def _mirror_y_axis(axis, nx, ny, nz):
     return np.column_stack([_field_yxz_to_flat(full[..., k]) for k in range(3)])
 
 
+def _mirror_x_scalar(flat, nx, ny, nz):
+    field = to_field_yxz(flat, nx, ny, nz)
+    return _field_yxz_to_flat(np.concatenate([field[:, ::-1, :], field], axis=1))
+
+
+def _mirror_x_axis(axis, nx, ny, nz):
+    comps = [to_field_yxz(axis[:, k], nx, ny, nz) for k in range(3)]
+    field = np.stack(comps, axis=-1)
+    mirror = field[:, ::-1, :, :].copy()
+    mirror[..., 0] *= -1.0
+    full = np.concatenate([mirror, field], axis=1)
+    return np.column_stack([_field_yxz_to_flat(full[..., k]) for k in range(3)])
+
+
 def sign_align(axis):
     """Make the line field a coherent vector field: point toward +x1, with +x3
     as a tie-breaker for near-vertical members (so streamlines don't flip)."""
@@ -66,7 +79,184 @@ def sign_align(axis):
     return ax
 
 
+def smooth_nematic_field(axis_flat, solid_flat, nx, ny, nz, sigma: float):
+    """Sign-invariant smoothing of a 3D line (nematic) field via the rank-1
+    orientation structure tensor T = v (x) v.
+
+    Unlike smoothing a globally sign-flipped vector field (which averages v and
+    -v to zero along sign-flip seams), T = (-v)(x)(-v) = v(x)v is strictly
+    sign-invariant. Returns ax_xyz:(nx,ny,nz,3) unit leading eigenvectors.
+    """
+    ax3 = np.stack([_to_3d(axis_flat[:, k], nx, ny, nz) for k in range(3)], axis=-1).astype(np.float64)
+    solid3 = _to_3d(solid_flat.astype(float), nx, ny, nz) > 0.5
+    ax3[~solid3] = 0.0
+    if sigma <= 0.0:
+        nrm = np.linalg.norm(ax3, axis=-1, keepdims=True)
+        nrm[nrm < 1e-12] = 1.0
+        ax3 = ax3 / nrm
+        ax3[~solid3] = 0.0
+        return ax3
+
+    from scipy import ndimage
+    w = ndimage.gaussian_filter(solid3.astype(np.float64), sigma) + 1e-9
+    T = np.empty((nx, ny, nz, 3, 3), dtype=np.float64)
+    for a in range(3):
+        for b in range(a, 3):
+            tab = ndimage.gaussian_filter(ax3[..., a] * ax3[..., b], sigma) / w
+            T[..., a, b] = tab
+            if a != b:
+                T[..., b, a] = tab
+    _, V = np.linalg.eigh(T)
+    lead = V[..., :, 2]                          # eigenvector for largest eigenvalue
+    lead[~solid3] = 0.0
+    return lead
+
+
+def _sample_nematic_trilinear(ax_xyz, frac_xyz, solid_xyz, pts, tangents):
+    """Tangent-aligned trilinear interpolation of a nematic line field.
+
+    pts:(m,3) in cell-center coordinates [0.5, n-0.5]; tangents:(m,3) unit.
+    Each of the 8 surrounding grid vertices is aligned to `tangents` via
+    sign(v_c . t) BEFORE averaging, completely eliminating head-to-head sign
+    cancellation seams. Returns (vecs:(m,3), dens:(m,), in_solid:(m,)).
+    """
+    nx, ny, nz, _ = ax_xyz.shape
+    u = pts[:, 0] - 0.5
+    v = pts[:, 1] - 0.5
+    w = pts[:, 2] - 0.5
+    in_bounds = (u >= 0.0) & (u <= nx - 1.0) & (v >= 0.0) & (v <= ny - 1.0) & (w >= 0.0) & (w <= nz - 1.0)
+    u = np.clip(u, 0.0, nx - 1.00001)
+    v = np.clip(v, 0.0, ny - 1.00001)
+    w = np.clip(w, 0.0, nz - 1.00001)
+    i0 = np.floor(u).astype(np.int32); tx = u - i0
+    j0 = np.floor(v).astype(np.int32); ty = v - j0
+    k0 = np.floor(w).astype(np.int32); tz = w - k0
+    i1 = np.minimum(i0 + 1, nx - 1)
+    j1 = np.minimum(j0 + 1, ny - 1)
+    k1 = np.minimum(k0 + 1, nz - 1)
+
+    vec_acc = np.zeros_like(pts, dtype=np.float64)
+    den_acc = np.zeros(pts.shape[0], dtype=np.float64)
+    sol_acc = np.zeros(pts.shape[0], dtype=np.float64)
+    for ii, wx in ((i0, 1.0 - tx), (i1, tx)):
+        for jj, wy in ((j0, 1.0 - ty), (j1, ty)):
+            wxy = wx * wy
+            for kk, wz in ((k0, 1.0 - tz), (k1, tz)):
+                wt = wxy * wz
+                vc = ax_xyz[ii, jj, kk]
+                # Align nematic corner vector to current streamline tangent
+                flip = np.sum(vc * tangents, axis=1, keepdims=True) < 0.0
+                vc_al = np.where(flip, -vc, vc)
+                vec_acc += wt[:, None] * vc_al
+                den_acc += wt * frac_xyz[ii, jj, kk]
+                sol_acc += wt * solid_xyz[ii, jj, kk]
+
+    nrm = np.linalg.norm(vec_acc, axis=1, keepdims=True)
+    valid = in_bounds & (sol_acc >= 0.35) & (nrm[:, 0] > 1e-4)
+    vec_out = vec_acc / np.where(nrm > 1e-12, nrm, 1.0)
+    return vec_out, den_acc, valid
+
+
+def trace_nematic_streamlines(ax_xyz, frac_xyz, solid_xyz, seeds,
+                              step_len: float = 0.25, max_steps: int = 1200,
+                              max_length: float = 200.0):
+    """Pure-NumPy bidirectional tangent-aligned RK4 integrator for 3D line fields.
+
+    Returns a list of `(pts_array:(m,3), dens_array:(m,))` polylines.
+    """
+    seeds = np.asarray(seeds, dtype=np.float64)
+    n_seeds = seeds.shape[0]
+    n_steps = min(max_steps, max(1, int(max_length / max(step_len, 1e-3))))
+    sol_f = solid_xyz.astype(np.float64)
+
+    # Initial unit directions at seed locations (nearest cell center)
+    ix = np.clip(np.floor(seeds[:, 0]).astype(np.int32), 0, ax_xyz.shape[0] - 1)
+    iy = np.clip(np.floor(seeds[:, 1]).astype(np.int32), 0, ax_xyz.shape[1] - 1)
+    iz = np.clip(np.floor(seeds[:, 2]).astype(np.int32), 0, ax_xyz.shape[2] - 1)
+    v0 = ax_xyz[ix, iy, iz].copy()
+    v0n = np.linalg.norm(v0, axis=1, keepdims=True)
+    v0 = v0 / np.where(v0n > 1e-12, v0n, 1.0)
+
+    def _trace(sign: float):
+        pts_hist = [[] for _ in range(n_seeds)]
+        den_hist = [[] for _ in range(n_seeds)]
+        p = seeds.copy()
+        t = sign * v0.copy()
+        alive = np.linalg.norm(t, axis=1) > 0.5
+        d0 = frac_xyz[ix, iy, iz]
+        for s in range(n_seeds):
+            if alive[s]:
+                pts_hist[s].append(p[s].copy())
+                den_hist[s].append(float(d0[s]))
+        for _ in range(n_steps):
+            idx = np.flatnonzero(alive)
+            if idx.size == 0:
+                break
+            pa, ta = p[idx], t[idx]
+            k1, _, ok1 = _sample_nematic_trilinear(ax_xyz, frac_xyz, sol_f, pa, ta)
+            k2, _, ok2 = _sample_nematic_trilinear(ax_xyz, frac_xyz, sol_f, pa + 0.5 * step_len * k1, k1)
+            k3, _, ok3 = _sample_nematic_trilinear(ax_xyz, frac_xyz, sol_f, pa + 0.5 * step_len * k2, k2)
+            k4, _, ok4 = _sample_nematic_trilinear(ax_xyz, frac_xyz, sol_f, pa + step_len * k3, k3)
+            vel = (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
+            vn = np.linalg.norm(vel, axis=1, keepdims=True)
+            p_next = pa + step_len * vel
+            t_next = vel / np.where(vn > 1e-12, vn, 1.0)
+            _, den_next, ok_end = _sample_nematic_trilinear(ax_xyz, frac_xyz, sol_f, p_next, t_next)
+            ok = ok1 & ok2 & ok3 & ok4 & ok_end & (vn[:, 0] > 1e-4)
+            alive[idx[~ok]] = False
+            good = idx[ok]
+            p[good] = p_next[ok]
+            t[good] = t_next[ok]
+            for g_i, pt, dv in zip(good, p_next[ok], den_next[ok]):
+                pts_hist[g_i].append(pt.copy())
+                den_hist[g_i].append(float(dv))
+        return pts_hist, den_hist
+
+    fwd_pts, fwd_den = _trace(+1.0)
+    bwd_pts, bwd_den = _trace(-1.0)
+
+    polylines = []
+    for s in range(n_seeds):
+        bp = bwd_pts[s][::-1]
+        bd = bwd_den[s][::-1]
+        fp = fwd_pts[s][1:] if len(bp) > 0 else fwd_pts[s]
+        fd = fwd_den[s][1:] if len(bd) > 0 else fwd_den[s]
+        pts_line = bp + fp
+        den_line = bd + fd
+        if len(pts_line) >= 2:
+            polylines.append((np.asarray(pts_line, dtype=np.float32),
+                              np.asarray(den_line, dtype=np.float32)))
+    return polylines
+
+
+def integrate_nematic_streamlines(ax_xyz, frac_xyz, solid_xyz, seeds,
+                                  step_len: float = 0.25, max_steps: int = 1200,
+                                  max_length: float = 200.0):
+    """Bidirectional tangent-aligned RK4 streamline integrator -> pv.PolyData."""
+    import pyvista as pv
+
+    polylines = trace_nematic_streamlines(
+        ax_xyz, frac_xyz, solid_xyz, seeds,
+        step_len=step_len, max_steps=max_steps, max_length=max_length,
+    )
+    if not polylines:
+        return pv.PolyData()
+    all_pts, all_den, lines = [], [], []
+    offset = 0
+    for pts_arr, den_arr in polylines:
+        m = pts_arr.shape[0]
+        all_pts.append(pts_arr)
+        all_den.append(den_arr)
+        lines.append(np.concatenate([[m], np.arange(offset, offset + m, dtype=np.int64)]))
+        offset += m
+    poly = pv.PolyData(np.vstack(all_pts))
+    poly.lines = np.concatenate(lines)
+    poly["density"] = np.concatenate(all_den)
+    return poly
+
+
 def main():
+    import pyvista as pv
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("npz")
     p.add_argument("--out", default=None)
@@ -75,7 +265,7 @@ def main():
                    help="subsample seeds (0=auto)")
     p.add_argument("--n-seeds", type=int, default=250, help="approx number of seeds")
     p.add_argument("--smooth", type=float, default=1.2,
-                   help="gaussian sigma (elements) to smooth the orientation field")
+                   help="gaussian sigma (elements) to smooth the nematic structure tensor")
     p.add_argument("--tube", type=float, default=0.22, help="tube radius (elements)")
     p.add_argument("--color", default=None, help="single streamline color (else by density)")
     p.add_argument("--no-body", action="store_true", help="don't draw the faint body")
@@ -83,12 +273,14 @@ def main():
                    help="paper-style view: no axes, tighter zoom, cropped whitespace")
     p.add_argument("--mirror-y", action="store_true",
                    help="mirror a half-y symmetry result into full width for presentation")
+    p.add_argument("--mirror-x", action="store_true",
+                   help="mirror a half-x symmetry result across x=0 into full span (e.g. MBB beam)")
     p.add_argument("--interactive", action="store_true")
     args = p.parse_args()
 
     d = np.load(args.npz)
     nx, ny, nz = int(d["nelx"]), int(d["nely"]), int(d["nelz"])
-    axis = sign_align(sm.stiff_axis(d["alpha"], d["beta"], d["gamma"]))  # (nele,3) flat F
+    axis = sm.stiff_axis(d["alpha"], d["beta"], d["gamma"])  # (nele,3) flat F
     rho_bar = d["rho_bar"]
     frac = d["Frac"]
     if args.mirror_y:
@@ -97,44 +289,30 @@ def main():
         frac = _mirror_y_scalar(frac, nx, ny, nz)
         ny *= 2
         print(f"mirrored half-y result for streamlines: {nx}x{ny}x{nz}")
+    if args.mirror_x:
+        axis = _mirror_x_axis(axis, nx, ny, nz)
+        rho_bar = _mirror_x_scalar(rho_bar, nx, ny, nz)
+        frac = _mirror_x_scalar(frac, nx, ny, nz)
+        nx *= 2
+        print(f"mirrored half-x result for streamlines: {nx}x{ny}x{nz}")
     solid_flat = rho_bar >= args.threshold
-    axis[~solid_flat] = 0.0                               # zero in void -> streamlines stop
 
-    # smooth the (sign-aligned) field for long, coherent streamlines. Normalized
-    # convolution (divide by smoothed solid weight) keeps void zeros from dragging
-    # down solid values near member boundaries.
-    if args.smooth > 0:
-        from scipy import ndimage
-        solid3 = _to_3d(solid_flat.astype(float), nx, ny, nz) > 0.5
-        w = ndimage.gaussian_filter(solid3.astype(np.float32), args.smooth) + 1e-6
-        comp = [ndimage.gaussian_filter(_to_3d(axis[:, k], nx, ny, nz), args.smooth) / w
-                for k in range(3)]
-        ax3 = np.stack(comp, axis=-1)
-        nrm = np.linalg.norm(ax3, axis=-1, keepdims=True); nrm[nrm < 1e-9] = 1.0
-        ax3 = ax3 / nrm
-        ax3[~solid3] = 0.0
-        vecs = np.column_stack([ax3[..., k].ravel(order="F") for k in range(3)])
-    else:
-        vecs = np.column_stack([_vtk_order(axis[:, k], nx, ny, nz) for k in range(3)])
-    dens = _vtk_order(frac, nx, ny, nz)
-    solid_vtk = _vtk_order(solid_flat.astype(float), nx, ny, nz) > 0.5
+    # Sign-invariant nematic structure-tensor smoothing + tangent-aligned RK4
+    ax_xyz = smooth_nematic_field(axis, solid_flat, nx, ny, nz, args.smooth)
+    frac_xyz = _to_3d(frac, nx, ny, nz).astype(np.float64)
+    solid_xyz = _to_3d(solid_flat.astype(float), nx, ny, nz) > 0.5
 
-    grid = pv.ImageData(dimensions=(nx, ny, nz), spacing=(1, 1, 1), origin=(0.5, 0.5, 0.5))
-    grid["vectors"] = vecs
-    grid["density"] = dens
-    grid.set_active_vectors("vectors")
-
-    # seeds: subsample solid element centers
-    centers = grid.points[solid_vtk]
+    # Seeds: subsample solid element centers
+    sx, sy, sz = np.where(solid_xyz)
+    centers = np.column_stack([sx + 0.5, sy + 0.5, sz + 0.5])
     n_solid = len(centers)
     stride = args.seed_stride or max(1, n_solid // max(1, args.n_seeds))
-    seed = pv.PolyData(centers[::stride])
-    print(f"{nx}x{ny}x{nz}: {n_solid} solid pts, {seed.n_points} seeds")
+    seed_pts = centers[::stride]
+    print(f"{nx}x{ny}x{nz}: {n_solid} solid pts, {len(seed_pts)} seeds (nematic tensor + RK4)")
 
-    streams = grid.streamlines_from_source(
-        seed, vectors="vectors", integration_direction="both",
-        max_steps=4000, max_length=4.0 * nx, initial_step_length=0.2,
-        terminal_speed=1e-4,
+    streams = integrate_nematic_streamlines(
+        ax_xyz, frac_xyz, solid_xyz, seed_pts,
+        step_len=0.25, max_steps=1600, max_length=4.0 * nx,
     )
     print(f"streamlines: {streams.n_points:,} pts, {streams.n_lines:,} lines")
     tubes = streams.tube(radius=args.tube)

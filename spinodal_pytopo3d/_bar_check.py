@@ -75,6 +75,34 @@ def main():
         ok = False
         print("  FAIL: assembled anisotropy does not reproduce the material data")
 
+    # --- 3. simp_baseline unit KE consistency (regression gate) --------------
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import spsolve
+    from pytopo3d.utils.assembly import build_edof
+    from spinodal_pytopo3d.simp_baseline import isotropic_unit_KE
+
+    KE_base = isotropic_unit_KE(0.3)
+    edofMat, _, _ = build_edof(nelx, nely, nelz)
+    edof0 = edofMat - 1
+    iK0 = np.repeat(edof0, 24, axis=1).ravel()
+    jK0 = np.tile(edof0, (1, 24)).ravel()
+    nfree = fea.freedofs0.size
+    g2r = np.full(fea.ndof, -1, dtype=np.int64)
+    g2r[fea.freedofs0] = np.arange(nfree)
+    ri, rj = g2r[iK0], g2r[jK0]
+    act = (ri >= 0) & (rj >= 0)
+    vals = np.tile(KE_base.ravel(), n)[act]
+    Kff = sp.coo_matrix((vals, (ri[act], rj[act])), shape=(nfree, nfree)).tocsr()
+    U_base = np.zeros(fea.ndof)
+    U_base[fea.freedofs0] = spsolve(Kff, F[fea.freedofs0])
+    c_base = float(F @ U_base)
+    err_base = abs(c_base - c_ref) / c_ref
+    print(f"simp_baseline bar: c = {c_base:.2f} vs analytic {c_ref:.2f} "
+          f"(err {100*err_base:.1f}%)")
+    if err_base > 0.05:
+        ok = False
+        print("  FAIL: simp_baseline KE is inconsistent with build_edof")
+
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

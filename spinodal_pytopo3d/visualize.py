@@ -37,23 +37,32 @@ def visualize(npz_path, thresh=0.5, quiver_stride=1, out_path=None):
     d = np.load(npz_path)
     nelx, nely, nelz = int(d["nelx"]), int(d["nely"]), int(d["nelz"])
     V, Frac = d["V"], d["Frac"]
+    rho_bar = d["rho_bar"] if "rho_bar" in d else None
     alpha, beta, gamma = d["alpha"], d["beta"], d["gamma"]
     elx, ely, elz = _grid_index(nelx, nely, nelz)
 
-    show = V >= thresh * V.max() if V.max() > 0 else V > 1e9
+    # Mask solid elements by macro presence rho_bar (not V=rho_bar*Frac, which
+    # hides valid Frac=0.3 solid elements when V.max()=0.7).
+    if rho_bar is not None:
+        show = rho_bar >= thresh
+        mask_label = f"rho_bar>={thresh:.2f}"
+    else:
+        show = V >= thresh * V.max() if V.max() > 0 else V > 1e9
+        mask_label = f"V>={thresh:.2f}·max"
     fig = plt.figure(figsize=(13, 5))
 
     # (a) density voxels
     ax = fig.add_subplot(1, 2, 1, projection="3d")
     vox = np.zeros((nelx, nely, nelz), dtype=bool)
     col = np.zeros(vox.shape + (4,))
-    cmap = cm.get_cmap("plasma")
-    fr_norm = (Frac - 0.3) / 0.4
-    for i in np.where(show)[0]:
-        vox[elx[i], ely[i], elz[i]] = True
-        col[elx[i], ely[i], elz[i]] = cmap(np.clip(fr_norm[i], 0, 1))
+    cmap = matplotlib.colormaps["plasma"]
+    fr_norm = np.clip((Frac - 0.3) / 0.4, 0.0, 1.0)
+    idx = np.flatnonzero(show)
+    if idx.size > 0:
+        vox[elx[idx], ely[idx], elz[idx]] = True
+        col[elx[idx], ely[idx], elz[idx]] = cmap(fr_norm[idx])
     ax.voxels(vox, facecolors=col, edgecolor=(0, 0, 0, 0.06))
-    ax.set_title(f"spinodal density (Frac)  |  shown V>={thresh:.2f}·max")
+    ax.set_title(f"spinodal density (Frac)  |  shown {mask_label}")
     ax.set_box_aspect((nelx, nely, nelz))
     m = cm.ScalarMappable(cmap=cmap); m.set_array([0.3, 0.7])
     fig.colorbar(m, ax=ax, shrink=0.5, label="Frac")

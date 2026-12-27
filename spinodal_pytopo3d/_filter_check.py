@@ -71,6 +71,42 @@ def main():
         if (nely == nelz) and d_up > 1e-12:
             ok = False
             print("  FAIL: upstream unexpectedly deviates on an ny==nz mesh")
+
+    # Mirror-symmetric half-domain filter gate: must match full-domain filter
+    # on any y-symmetric density field to machine precision AND preserve H == H.T.
+    rng = np.random.default_rng(42)
+    for nelx, ny_half, nelz, rmin in ((12, 4, 6, 2.5), (16, 3, 8, 4.2), (10, 5, 5, 1.8)):
+        H_full, Hs_full = build_filter_fast(nelx, 2 * ny_half, nelz, rmin, mirror_y0=False)
+        H_mir, Hs_mir = build_filter_fast(nelx, ny_half, nelz, rmin, mirror_y0=True)
+        sym_err = abs(H_mir - H_mir.T).max()
+        z_half_3d = rng.uniform(0.0, 1.0, (ny_half, nelx, nelz))
+        z_full_3d = np.concatenate([z_half_3d[::-1, :, :], z_half_3d], axis=0)
+        f_mir = ((H_mir @ z_half_3d.ravel(order="F")) / Hs_mir).reshape((ny_half, nelx, nelz), order="F")
+        f_full = ((H_full @ z_full_3d.ravel(order="F")) / Hs_full).reshape((2 * ny_half, nelx, nelz), order="F")[ny_half:]
+        err = float(np.max(np.abs(f_mir - f_full)))
+        print(f"mirror_y0 {nelx}x{ny_half}x{nelz} rmin={rmin:.2f}: "
+              f"max|f_half - f_full_sym|={err:.2e}  max|H - H.T|={sym_err:.2e}")
+        if err > 1e-13 or sym_err > 1e-13:
+            ok = False
+            print("  FAIL: mirror_y0 filter does not match symmetric full-domain filter")
+
+    # Quarter-symmetry (mirror_x0 + mirror_y0, e.g. 3D MBB beam) gate
+    nx_q, ny_q, nz_q, rq = 8, 4, 6, 2.3
+    H_qfull, Hs_qfull = build_filter_fast(2 * nx_q, 2 * ny_q, nz_q, rq)
+    H_q, Hs_q = build_filter_fast(nx_q, ny_q, nz_q, rq, mirror_y0=True, mirror_x0=True)
+    q_sym = abs(H_q - H_q.T).max()
+    z_q = rng.uniform(0.0, 1.0, (ny_q, nx_q, nz_q))
+    z_qy = np.concatenate([z_q[::-1, :, :], z_q], axis=0)
+    z_qxy = np.concatenate([z_qy[:, ::-1, :], z_qy], axis=1)
+    fq = ((H_q @ z_q.ravel(order="F")) / Hs_q).reshape((ny_q, nx_q, nz_q), order="F")
+    ff = ((H_qfull @ z_qxy.ravel(order="F")) / Hs_qfull).reshape((2 * ny_q, 2 * nx_q, nz_q), order="F")[ny_q:, nx_q:, :]
+    q_err = float(np.max(np.abs(fq - ff)))
+    print(f"mirror_x0+y0 {nx_q}x{ny_q}x{nz_q} rmin={rq:.2f}: "
+          f"max|f_quarter - f_full_sym|={q_err:.2e}  max|H - H.T|={q_sym:.2e}")
+    if q_err > 1e-13 or q_sym > 1e-13:
+        ok = False
+        print("  FAIL: quarter-symmetry filter does not match full-domain filter")
+
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

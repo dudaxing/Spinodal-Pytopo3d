@@ -25,6 +25,9 @@ import numpy as np
 import scipy.ndimage as ndi
 
 from spinodal_pytopo3d.render_spinodal import (
+    _dual_owners_and_ranges,
+    _eval_blended_grf,
+    _smoothstep,
     build_smooth_macro_field,
     build_spinodal_field,
     global_phases,
@@ -32,6 +35,7 @@ from spinodal_pytopo3d.render_spinodal import (
     load_npz_fields,
     m_from_gamma,
     make_axis_coords,
+    mirror_fields_y,
     nearest_material_index_map,
     owner_indices,
     owner_ranges,
@@ -70,42 +74,119 @@ def _interp_keep(keep, coords, xpx, ypx, zc_elem):
                                order=0, mode="nearest") > 0.5
 
 
+def _save_1bit_png(path: Path, cured_xy: np.ndarray):
+    """Save boolean (x, y) slice as a compact 1-bit monochrome PNG (y flipped up)."""
+    arr = np.ascontiguousarray(cured_xy.T[::-1], dtype=bool)
+    try:
+        from PIL import Image
+        Image.fromarray(arr).save(path)
+    except Exception:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        plt.imsave(path, arr, cmap="gray", vmin=0, vmax=1)
+
+
 def slice_layer(zc_elem, xpx, ypx, fields, nearest, base, kappa, n_waves, phases,
-                sdf, sdf_coords, keep=None, keep_coords=None):
+                sdf, sdf_coords, keep=None, keep_coords=None, blend: bool = True):
+    # Evaluate macro inside mask FIRST and skip all void cells (~6-10x faster)
+    inside = _interp_inside(sdf, sdf_coords, xpx, ypx, zc_elem)
+    if keep is not None:
+        inside = inside & _interp_keep(keep, keep_coords, xpx, ypx, zc_elem)
+    cured = np.zeros((len(xpx), len(ypx)), dtype=bool)
+    if not inside.any():
+        return cured
+
     ny, nx, nz = fields["Frac"].shape
-    iz = int(np.clip(np.floor(zc_elem), 0, nz - 1))
-    ixo, iyo = owner_indices(xpx, nx), owner_indices(ypx, ny)
-    xr, yr = owner_ranges(ixo, nx), owner_ranges(iyo, ny)
-    micro = np.full((len(xpx), len(ypx)), -1.0, np.float32)
     frac, al, be, ga = fields["Frac"], fields["alpha"], fields["beta"], fields["gamma"]
-    import scipy.special as special
-    zg = np.float32(zc_elem)                          # GLOBAL z (seamless across layers)
-    for ix in range(nx):
-        xs = xr[ix]
-        if xs.start == xs.stop:
+    zg = np.float32(zc_elem)
+
+    if not blend:
+        import scipy.special as special
+        iz = int(np.clip(np.floor(zc_elem), 0, nz - 1))
+        ixo, iyo = owner_indices(xpx, nx), owner_indices(ypx, ny)
+        xr, yr = owner_ranges(ixo, nx), owner_ranges(iyo, ny)
+        for ix in range(nx):
+            xs = xr[ix]
+            if xs.start >= xs.stop or not inside[xs, :].any():
+                continue
+            xg = xpx[xs]
+            for iy in range(ny):
+                ys = yr[iy]
+                if ys.start >= ys.stop or not inside[xs, ys].any():
+                    continue
+                yg = ypx[ys]
+                py, px, pz = nearest[:, iy, ix, iz]
+                fr = float(np.clip(frac[py, px, pz], 1e-5, 1 - 1e-5))
+                cut = np.float32(np.sqrt(2.0) * special.erfinv(2 * fr - 1))
+                R = rotation(float(al[py, px, pz]), float(be[py, px, pz]), float(ga[py, px, pz]))
+                vecs = base @ R.T
+                XX, YY = np.meshgrid(xg, yg, indexing="ij")
+                pts = np.column_stack((XX.ravel(), YY.ravel(),
+                                       np.full(XX.size, zg, np.float32))).astype(np.float32)
+                ang = pts @ vecs.T
+                ang *= kappa; ang += phases[None, :]; np.cos(ang, out=ang)
+                phi = ang.sum(1).astype(np.float32) * np.float32(np.sqrt(2.0 / n_waves))
+                cured[xs, ys] = ((cut - phi).reshape((len(xg), len(yg))) >= 0) & inside[xs, ys]
+        return cured
+
+    # Seamless C^1 variance-normalized dual-cell blending on z = zc_elem
+    _, xr = _dual_owners_and_ranges(xpx, nx)
+    _, yr = _dual_owners_and_ranges(ypx, ny)
+    dz = int(np.clip(np.floor(zc_elem - 0.5), 0, nz - 1))
+    dz1 = min(dz + 1, nz - 1)
+    if dz1 > dz:
+        tz = float(np.clip((zc_elem - 0.5) - dz, 0.0, 1.0))
+        sz = np.float32(tz * tz * (3.0 - 2.0 * tz))
+        wz_pair = (np.float32(1.0) - sz, sz)
+        cz_pair = (dz, dz1)
+    else:
+        wz_pair = (np.float32(1.0),)
+        cz_pair = (dz,)
+
+    cos_p = np.cos(phases).astype(np.float32)
+    sin_p = np.sin(phases).astype(np.float32)
+
+    for dx in range(nx):
+        xs = xr[dx]
+        if xs.start >= xs.stop or not inside[xs, :].any():
             continue
-        xg = xpx[xs]                                  # GLOBAL coords
-        for iy in range(ny):
-            ys = yr[iy]
-            if ys.start == ys.stop:
+        xg = xpx[xs]
+        dx1 = min(dx + 1, nx - 1)
+        sx = _smoothstep(np.clip((xg - 0.5) - dx, 0.0, 1.0)).astype(np.float32) if dx1 > dx else np.zeros_like(xg)
+        wx_pair = (1.0 - sx, sx) if dx1 > dx else (np.ones_like(xg, dtype=np.float32),)
+        cx_pair = (dx, dx1) if dx1 > dx else (dx,)
+
+        for dy in range(ny):
+            ys = yr[dy]
+            if ys.start >= ys.stop or not inside[xs, ys].any():
                 continue
             yg = ypx[ys]
-            py, px, pz = nearest[:, iy, ix, iz]
-            fr = float(np.clip(frac[py, px, pz], 1e-5, 1 - 1e-5))
-            cut = np.float32(np.sqrt(2.0) * special.erfinv(2 * fr - 1))
-            R = rotation(float(al[py, px, pz]), float(be[py, px, pz]), float(ga[py, px, pz]))
-            vecs = base @ R.T
+            dy1 = min(dy + 1, ny - 1)
+            sy = _smoothstep(np.clip((yg - 0.5) - dy, 0.0, 1.0)).astype(np.float32) if dy1 > dy else np.zeros_like(yg)
+            wy_pair = (1.0 - sy, sy) if dy1 > dy else (np.ones_like(yg, dtype=np.float32),)
+            cy_pair = (dy, dy1) if dy1 > dy else (dy,)
+
             XX, YY = np.meshgrid(xg, yg, indexing="ij")
             pts = np.column_stack((XX.ravel(), YY.ravel(),
                                    np.full(XX.size, zg, np.float32))).astype(np.float32)
-            ang = pts @ vecs.T
-            ang *= kappa; ang += phases[None, :]; np.cos(ang, out=ang)
-            phi = ang.sum(1).astype(np.float32) * np.float32(np.sqrt(2.0 / n_waves))
-            micro[xs, ys] = (cut - phi).reshape((len(xg), len(yg)))
-    inside = _interp_inside(sdf, sdf_coords, xpx, ypx, zc_elem)
-    cured = (micro >= 0) & inside
-    if keep is not None:
-        cured &= _interp_keep(keep, keep_coords, xpx, ypx, zc_elem)
+            corner_entries = {}
+            for wx, cx in zip(wx_pair, cx_pair):
+                for wy, cy in zip(wy_pair, cy_pair):
+                    w2 = (wx[:, None] * wy[None, :]).ravel()
+                    for wz, cz in zip(wz_pair, cz_pair):
+                        owner = tuple(int(v) for v in nearest[:, cy, cx, cz])
+                        w3 = w2 * wz
+                        if owner in corner_entries:
+                            corner_entries[owner] = corner_entries[owner] + w3
+                        else:
+                            corner_entries[owner] = w3
+
+            vals = _eval_blended_grf(
+                pts, corner_entries, base, kappa, cos_p, sin_p, phases,
+                n_waves, frac, al, be, ga,
+            )
+            cured[xs, ys] = (vals.reshape((len(xg), len(yg))) >= 0) & inside[xs, ys]
     return cured
 
 
@@ -130,9 +211,17 @@ def main():
                    help="remove floating bits via 3D connected components (keep largest)")
     p.add_argument("--declutter-spc", type=int, default=6,
                    help="cleanup-resolution samples/cell for the 3D connectivity pass")
+    p.add_argument("--mirror-y", action="store_true",
+                   help="mirror a half-y symmetry result into full width before slicing")
+    p.add_argument("--no-blend", action="store_true",
+                   help="use legacy piecewise-constant per-cell GRF instead of seamless blending")
     args = p.parse_args()
 
     fields, nx, ny, nz, raw = load_npz_fields(args.npz)
+    if args.mirror_y:
+        fields = mirror_fields_y(fields)
+        ny *= 2
+        print(f"mirrored half-y result for slicing: {nx}x{ny}x{nz}")
     mask = fields["rho_bar"] >= args.threshold
     nearest = nearest_material_index_map(mask)
 
@@ -171,7 +260,8 @@ def main():
         macro_c = build_smooth_macro_field(mask, xcc, ycc, zcc, spc_c, args.macro_sigma, True)
         micro_c = build_spinodal_field(mask, fields["Frac"], fields["alpha"], fields["beta"],
                                        fields["gamma"], xcc, ycc, zcc, m_eff, args.n_waves,
-                                       args.seed, phases)
+                                       args.seed, phases, blend=not args.no_blend,
+                                       active_macro=-macro_c)
         solid_c = np.minimum(micro_c, -macro_c) >= 0
         keep, ncomp, nkept = keep_largest_component(solid_c, 26)
         keep_coords = (xcc, ycc, zcc)
@@ -197,10 +287,11 @@ def main():
     for li in layers:
         zc_elem = (li + 0.5) / nlayers * nz
         cured = slice_layer(zc_elem, xpx, ypx, fields, nearest, base, kappa,
-                            args.n_waves, phases, sdf, sdf_coords, keep, keep_coords)
+                            args.n_waves, phases, sdf, sdf_coords, keep, keep_coords,
+                            blend=not args.no_blend)
         frac_cure = float(cured.mean())
         fn = outdir / f"layer_{li:04d}.png"
-        plt.imsave(fn, cured.T[::-1], cmap="gray", vmin=0, vmax=1)  # T->(row=y); flip y up
+        _save_1bit_png(fn, cured)
         imgs.append((li, cured, frac_cure))
         print(f"  layer {li:4d}/{nlayers} z={zc_elem:.2f}el  cured={frac_cure*100:.1f}%  "
               f"{time.time()-t0:.1f}s -> {fn.name}")

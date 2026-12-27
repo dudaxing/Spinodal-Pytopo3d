@@ -34,20 +34,9 @@ import numpy as np
 import scipy.io
 
 _PACKAGE_DIR = os.path.dirname(__file__)
-_LEGACY_MAT = os.path.join(
-    _PACKAGE_DIR, "..", "\u529b\u5b66\u9690\u8eab\u539f\u59cb\u4ee3\u7801",
-    "materials", "coefficients_3d.mat"
-)
-_CANTILEVER_MAT = os.path.join(
-    _PACKAGE_DIR, "..",
-    "\u529b\u5b66\u9690\u8eabto\u60ac\u81c2\u6881\u67d4\u5ea6\u6700\u5c0f\u5316",
-    "materials", "coefficients_3d.mat"
-)
 _MATERIAL_CANDIDATES = (
     os.path.join(_PACKAGE_DIR, "materials", "coefficients_3d.mat"),
     os.path.join(_PACKAGE_DIR, "..", "materials", "coefficients_3d.mat"),
-    _LEGACY_MAT,
-    _CANTILEVER_MAT,
 )
 _DEFAULT_MAT = next((p for p in _MATERIAL_CANDIDATES if os.path.exists(p)),
                     _MATERIAL_CANDIDATES[0])
@@ -191,19 +180,148 @@ def stiff_axis(alpha, beta, gamma):
     return U[:, :, 2]   # U @ [0,0,1]
 
 
+def euler_to_rot3(alpha, beta, gamma) -> np.ndarray:
+    """Convert Euler angles (alpha, beta, gamma) -> rotation matrices U:(n,3,3)."""
+    alpha = np.asarray(alpha, float).ravel()
+    beta = np.asarray(beta, float).ravel()
+    gamma = np.asarray(gamma, float).ravel()
+    U, *_ = _rot3(alpha, beta, gamma)
+    return U
+
+
+def rot3_to_euler(U: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Invert U = Rx(gamma) @ Ry(beta) @ Rz(alpha) -> (alpha, beta, gamma).
+
+    Handles gimbal lock (|U[:,0,2]| -> 1, i.e. beta = +-pi/2) cleanly by setting
+    gamma = 0 and resolving alpha from the (1,0)/(1,1) entries.
+    """
+    U = np.asarray(U, float).reshape(-1, 3, 3)
+    sb = np.clip(U[:, 0, 2], -1.0, 1.0)
+    beta = np.arcsin(sb)
+    cb = np.sqrt(np.maximum(1.0 - sb * sb, 0.0))
+    regular = cb > 1e-7
+    alpha_reg = np.arctan2(-U[:, 0, 1], U[:, 0, 0])
+    gamma_reg = np.arctan2(-U[:, 1, 2], U[:, 2, 2])
+    alpha_lock = np.arctan2(U[:, 1, 0], U[:, 1, 1])
+    alpha = np.where(regular, alpha_reg, alpha_lock)
+    gamma = np.where(regular, gamma_reg, 0.0)
+    return alpha, beta, gamma
+
+
+def rodrigues_exp(omega: np.ndarray) -> np.ndarray:
+    """Matrix exponential exp([omega]_x) on so(3) -> SO(3).
+
+    omega: (n, 3) rotation vectors (axis * angle in radians).
+    Returns R: (n, 3, 3) orthogonal matrices with det = +1.
+    """
+    w = np.asarray(omega, float).reshape(-1, 3)
+    n = w.shape[0]
+    theta2 = np.sum(w * w, axis=1)
+    theta = np.sqrt(theta2)
+    small = theta < 1e-5
+    safe_t = np.where(small, 1.0, theta)
+    safe_t2 = safe_t * safe_t
+    A = np.where(small, 1.0 - theta2 / 6.0, np.sin(safe_t) / safe_t)
+    B = np.where(small, 0.5 - theta2 / 24.0, (1.0 - np.cos(safe_t)) / safe_t2)
+
+    wx, wy, wz = w[:, 0], w[:, 1], w[:, 2]
+    R = np.empty((n, 3, 3), dtype=float)
+    R[:, 0, 0] = 1.0 - B * (wy * wy + wz * wz)
+    R[:, 0, 1] = -A * wz + B * wx * wy
+    R[:, 0, 2] = A * wy + B * wx * wz
+    R[:, 1, 0] = A * wz + B * wx * wy
+    R[:, 1, 1] = 1.0 - B * (wx * wx + wz * wz)
+    R[:, 1, 2] = -A * wx + B * wy * wz
+    R[:, 2, 0] = -A * wy + B * wx * wz
+    R[:, 2, 1] = A * wx + B * wy * wz
+    R[:, 2, 2] = 1.0 - B * (wx * wx + wy * wy)
+    return R
+
+
+def reorthogonalize_rot3(U: np.ndarray) -> np.ndarray:
+    """Project near-orthogonal (n, 3, 3) matrices back onto SO(3) via SVD."""
+    U = np.asarray(U, float).reshape(-1, 3, 3)
+    u, _, vh = np.linalg.svd(U)
+    R = u @ vh
+    det = np.linalg.det(R)
+    neg = det < 0
+    if np.any(neg):
+        u[neg, :, 2] *= -1.0
+        R[neg] = u[neg] @ vh[neg]
+    return R
+
+
+def rotation_voigt_from_U(U: np.ndarray):
+    """Build Voigt strain matrix N and gimbal-lock-free so(3) derivatives.
+
+    Under spatial left-perturbation U(omega) = exp([omega]_x) @ U:
+        dU/domega_k|_{0} = [e_k]_x @ U,   k in {x, y, z}.
+    Returns (N, dN_dwx, dN_dwy, dN_dwz), each (n, 6, 6).
+    This parameterization is everywhere nonsingular on SO(3) (including at
+    the Euler gimbal-lock configuration beta = +-pi/2 along the beam x1 axis).
+    """
+    U = np.asarray(U, float).reshape(-1, 3, 3)
+    n = U.shape[0]
+    Ut = np.ascontiguousarray(U.transpose(0, 2, 1))
+    N = _voigt(Ut)
+
+    # dU_wx = [e1]_x @ U  -> row0=0, row1=-U[2,:], row2=U[1,:]
+    dU_x = np.zeros((n, 3, 3))
+    dU_x[:, 1, :] = -U[:, 2, :]
+    dU_x[:, 2, :] = U[:, 1, :]
+    # dU_wy = [e2]_x @ U  -> row0=U[2,:], row1=0, row2=-U[0,:]
+    dU_y = np.zeros((n, 3, 3))
+    dU_y[:, 0, :] = U[:, 2, :]
+    dU_y[:, 2, :] = -U[:, 0, :]
+    # dU_wz = [e3]_x @ U  -> row0=-U[1,:], row1=U[0,:], row2=0
+    dU_z = np.zeros((n, 3, 3))
+    dU_z[:, 0, :] = -U[:, 1, :]
+    dU_z[:, 1, :] = U[:, 0, :]
+
+    dN_x = _voigt_deriv(Ut, dU_x.transpose(0, 2, 1))
+    dN_y = _voigt_deriv(Ut, dU_y.transpose(0, 2, 1))
+    dN_z = _voigt_deriv(Ut, dU_z.transpose(0, 2, 1))
+    return N, dN_x, dN_y, dN_z
+
+
+def principal_frame_from_voigt(vec6: np.ndarray, is_strain: bool = True) -> np.ndarray:
+    """Build orthonormal right-handed principal frames U:(n,3,3) in SO(3) from
+    symmetric 2nd-order Voigt tensors [xx, yy, zz, yz, xz, xy].
+
+    The columnar stiff axis U[:, :, 2] (local e3) aligns with the eigenvector of
+    largest-magnitude principal eigenvalue; U[:, :, 0] and U[:, :, 1] align with
+    the remaining two principal directions with det(U) = +1.
+    """
+    v = np.asarray(vec6, float).reshape(-1, 6)
+    n = v.shape[0]
+    shear = 0.5 if is_strain else 1.0
+    T = np.empty((n, 3, 3))
+    T[:, 0, 0] = v[:, 0]; T[:, 1, 1] = v[:, 1]; T[:, 2, 2] = v[:, 2]
+    T[:, 1, 2] = T[:, 2, 1] = shear * v[:, 3]
+    T[:, 0, 2] = T[:, 2, 0] = shear * v[:, 4]
+    T[:, 0, 1] = T[:, 1, 0] = shear * v[:, 5]
+    w, V = np.linalg.eigh(T)
+    # Sort columns by ascending |eigenvalue| -> column 2 is largest-magnitude axis
+    order = np.argsort(np.abs(w), axis=1)
+    U = np.take_along_axis(V, order[:, None, :], axis=2)
+    # Enforce right-handedness (det = +1)
+    det = np.linalg.det(U)
+    neg = det < 0
+    if np.any(neg):
+        U[neg, :, 0] *= -1.0
+    return U
+
+
 def principal_axis_angles(directions: np.ndarray):
     """Euler angles (alpha, beta, gamma) that align the columnar stiff axis
     (local e3) with each target direction -- the inverse of `stiff_axis`.
 
     With U = Rx(gamma) Ry(beta) Rz(alpha) the stiff axis is
         e3 = U @ [0,0,1] = [sin(beta), -sin(gamma) cos(beta), cos(gamma) cos(beta)]
-    (independent of alpha: rotation about the column axis is mechanically
-    near-degenerate for the transversely-isotropic columnar class). Inverting:
-        beta  = arcsin(dx);  gamma = atan2(-dy, dz);  alpha = 0 (free).
-
-    This depends only on _rot3 (the rotation construction), which the Voigt/Bond
-    and node-ordering bug fixes never touched, so the inverse is consistent with
-    the corrected forward map. Gated by `_orient_check.py`.
+    Note: CH_columnar_xy is tetragonal (D66 != (D11-D12)/2), so alpha has a
+    secondary in-plane shear effect; for full 3D principal-frame seeding
+    without Euler gimbal lock at beta=+-pi/2, prefer `principal_frame_from_voigt`
+    with SO(3) updates. Gated by `_orient_check.py`.
 
     directions: (n,3); need not be unit, sign irrelevant (a columnar axis is a
     line). Returns (alpha, beta, gamma), each (n,).

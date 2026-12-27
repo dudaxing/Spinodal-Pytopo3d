@@ -2,6 +2,7 @@ numpy
 scipy
 scikit-learn
 matplotlib
+Pillow
 trimesh
 scikit-image
 pyvista

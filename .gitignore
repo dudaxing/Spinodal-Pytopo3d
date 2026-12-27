@@ -17,3 +17,4 @@ spinodal_pytopo3d/results/*.ply
 # Local viewer/export scratch files.
 *.log
 *.tmp
+*.ckpt.npz

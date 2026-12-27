@@ -30,20 +30,37 @@ def _to_3d(flat, nelx, nely, nelz):
     return np.asarray(flat).reshape(nelz, nelx, nely).transpose(1, 2, 0)
 
 
-def _load(npz_path):
+def _load(npz_path, mirror_y: bool = False):
     d = np.load(npz_path)
     nelx, nely, nelz = int(d["nelx"]), int(d["nely"]), int(d["nelz"])
-    axis = sm.stiff_axis(d["alpha"], d["beta"], d["gamma"])  # (nele,3)
-    return d, nelx, nely, nelz, axis
+    if not mirror_y:
+        fields = {
+            "rho_bar": d["rho_bar"],
+            "Frac": d["Frac"],
+            "V": d["V"],
+            "alpha": d["alpha"],
+            "beta": d["beta"],
+            "gamma": d["gamma"],
+        }
+    else:
+        from spinodal_pytopo3d.render_spinodal import mirror_fields_y, to_field_yxz
+        f_yxz = {k: to_field_yxz(d[k], nelx, nely, nelz)
+                 for k in ("rho_bar", "Frac", "alpha", "beta", "gamma")}
+        m_yxz = mirror_fields_y(f_yxz)
+        nely *= 2
+        fields = {k: m_yxz[k].ravel(order="F") for k in ("rho_bar", "Frac", "alpha", "beta", "gamma")}
+        fields["V"] = fields["rho_bar"] * fields["Frac"]
+    axis = sm.stiff_axis(fields["alpha"], fields["beta"], fields["gamma"])  # (nele,3)
+    return fields, nelx, nely, nelz, axis
 
 
 def export_stl(npz_path, out_path=None, thresh=0.5, field="rho_bar",
-               smooth_iterations=3):
+               smooth_iterations=3, mirror_y: bool = False):
     """Marching-cubes STL of the macro shape (presence field >= thresh)."""
     from pytopo3d.utils.export import voxel_to_stl
 
-    d, nelx, nely, nelz, _ = _load(npz_path)
-    vol = _to_3d(d[field], nelx, nely, nelz)
+    fields, nelx, nely, nelz, _ = _load(npz_path, mirror_y=mirror_y)
+    vol = _to_3d(fields[field], nelx, nely, nelz)
     out_path = out_path or npz_path.replace(".npz", ".stl")
     voxel_to_stl(vol.astype(float), out_path, level=thresh, padding=1,
                  smooth_mesh=smooth_iterations > 0, smooth_iterations=smooth_iterations)
@@ -51,9 +68,9 @@ def export_stl(npz_path, out_path=None, thresh=0.5, field="rho_bar",
     return out_path
 
 
-def export_vtk(npz_path, out_path=None):
+def export_vtk(npz_path, out_path=None, mirror_y: bool = False):
     """Legacy ASCII VTK (STRUCTURED_POINTS, cell data) with density + orientation."""
-    d, nelx, nely, nelz, axis = _load(npz_path)
+    fields, nelx, nely, nelz, axis = _load(npz_path, mirror_y=mirror_y)
     nele = nelx * nely * nelz
     out_path = out_path or npz_path.replace(".npz", ".vtk")
 
@@ -61,9 +78,9 @@ def export_vtk(npz_path, out_path=None):
     def vtk_scalar(flat):
         return _to_3d(flat, nelx, nely, nelz).ravel(order="F")  # x fastest
 
-    V = vtk_scalar(d["V"])
-    Frac = vtk_scalar(d["Frac"])
-    rho_bar = vtk_scalar(d["rho_bar"])
+    V = vtk_scalar(fields["V"])
+    Frac = vtk_scalar(fields["Frac"])
+    rho_bar = vtk_scalar(fields["rho_bar"])
     ax = np.stack([_to_3d(axis[:, k], nelx, nely, nelz).ravel(order="F")
                    for k in range(3)], axis=1)  # (nele,3) in VTK order
 
@@ -87,19 +104,47 @@ def export_vtk(npz_path, out_path=None):
     return out_path
 
 
+def export_vti(npz_path, out_path=None, mirror_y: bool = False):
+    """Binary XML VTK ImageData (.vti) via PyVista (compact & fast for large meshes)."""
+    import pyvista as pv
+
+    fields, nelx, nely, nelz, axis = _load(npz_path, mirror_y=mirror_y)
+    out_path = out_path or npz_path.replace(".npz", ".vti")
+
+    def vtk_scalar(flat):
+        return _to_3d(flat, nelx, nely, nelz).ravel(order="F").astype(np.float32)
+
+    grid = pv.ImageData(dimensions=(nelx + 1, nely + 1, nelz + 1),
+                        spacing=(1.0, 1.0, 1.0), origin=(0.0, 0.0, 0.0))
+    grid.cell_data["V"] = vtk_scalar(fields["V"])
+    grid.cell_data["Frac"] = vtk_scalar(fields["Frac"])
+    grid.cell_data["rho_bar"] = vtk_scalar(fields["rho_bar"])
+    grid.cell_data["stiff_axis"] = np.stack(
+        [vtk_scalar(axis[:, k]) for k in range(3)], axis=1
+    )
+    grid.save(out_path, binary=True)
+    print(f"saved {out_path}  (binary XML VTK ImageData)")
+    return out_path
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("npz")
-    p.add_argument("--stl", action="store_true", help="export STL (default if neither given)")
-    p.add_argument("--vtk", action="store_true", help="export VTK")
+    p.add_argument("--stl", action="store_true", help="export STL (default if none given)")
+    p.add_argument("--vtk", action="store_true", help="export legacy ASCII VTK")
+    p.add_argument("--vti", action="store_true", help="export compressed binary VTI (PyVista)")
+    p.add_argument("--mirror-y", action="store_true",
+                   help="mirror a half-y symmetry result into full width before export")
     p.add_argument("--thresh", type=float, default=0.5)
     p.add_argument("--field", default="rho_bar", choices=["rho_bar", "V"])
     args = p.parse_args()
-    do_stl = args.stl or not (args.stl or args.vtk)
+    do_stl = args.stl or not (args.stl or args.vtk or args.vti)
     if do_stl:
-        export_stl(args.npz, thresh=args.thresh, field=args.field)
+        export_stl(args.npz, thresh=args.thresh, field=args.field, mirror_y=args.mirror_y)
     if args.vtk:
-        export_vtk(args.npz)
+        export_vtk(args.npz, mirror_y=args.mirror_y)
+    if args.vti:
+        export_vti(args.npz, mirror_y=args.mirror_y)
 
 
 if __name__ == "__main__":

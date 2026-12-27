@@ -4,8 +4,9 @@ Self-contained standard solid-isotropic SIMP + OC compliance minimization.
 Used to obtain the baseline compliance f0 that Senhora 2022 normalizes against
 (f/f0). Deliberately independent of PyTopo3D's `top3d`/`oc_update`/`apply_filter`,
 whose CPU paths reference CuPy symbols unconditionally and crash without a GPU.
-Reuses only PyTopo3D's bug-free helpers (mesh/edof/element/filter/solver) so the
-FEA is identical to the spinodal model's (verified: our B == lk_H8).
+Builds the unit isotropic H8 element stiffness via `fea_element` so its local
+node ordering (y-first) is 100% consistent with PyTopo3D's `build_edof`
+(avoiding PyTopo3D's internal `lk_H8` x-first vs `build_edof` y-first bug).
 """
 
 from __future__ import annotations
@@ -18,9 +19,18 @@ import scipy.sparse as sp
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "PyTopo3D-main"))
 from pytopo3d.utils.assembly import build_edof  # noqa: E402
-from pytopo3d.utils.stiffness import lk_H8  # noqa: E402
 
+from spinodal_pytopo3d.fea_element import (
+    element_B_integrated,
+    element_KE,
+    isotropic_D,
+)
 from spinodal_pytopo3d.spinodal_fea import _make_scatter_map
+
+
+def isotropic_unit_KE(nu: float = 0.3, h: float = 1.0) -> np.ndarray:
+    """Unit-modulus (E=1) isotropic H8 KE in build_edof's y-first node order."""
+    return element_KE(isotropic_D(1.0, nu), element_B_integrated(h))
 
 
 def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
@@ -29,7 +39,7 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
     """Standard SIMP+OC. Returns (xPhys, compliance)."""
     nele = nelx * nely * nelz
     ndof = 3 * (nelx + 1) * (nely + 1) * (nelz + 1)
-    KE = lk_H8(nu)
+    KE = isotropic_unit_KE(nu)
     KE_flat = KE.ravel()
     edofMat, _, _ = build_edof(nelx, nely, nelz)
     edof0 = edofMat - 1

@@ -46,17 +46,29 @@ def node_id0(ix, iy, iz, nelx, nely, nelz):
 def tip_load_force(nelx, nely, nelz, ndof, symmetry="none"):
     """Concentrated -x3 nodal load at the center of the free-end face.
 
-    The earlier implementation used a force_field entry on the last element and
-    PyTopo3D distributed it to that element's eight corner nodes. Fig. 5's load
-    is a point load on the right face center, so apply it directly to the node
-    (x=nelx, y=nely/2, z=nelz/2).
+    In `half-y` symmetry mode, the load node lies on the y=0 symmetry plane so
+    the half-domain carries half the total load (-0.5), matching full-domain
+    displacement identically (and giving c_half = 0.5 * c_full).
     """
     F = np.zeros(ndof)
     ix = nelx
     iy = 0 if symmetry == "half-y" else nely // 2
     iz = nelz // 2
     nid = node_id0(ix, iy, iz, nelx, nely, nelz)
-    F[3 * nid + 2] = -1.0
+    F[3 * nid + 2] = -0.5 if symmetry == "half-y" else -1.0
+    return F
+
+
+def edge_load_force(nelx, nely, nelz, ndof, symmetry="none"):
+    """Distributed -x3 load along the free-end lower edge (x=nelx, z=0).
+
+    In `half-y` mode, the node on the symmetry plane (iy=0) receives half
+    nodal weight (-0.5) so the half-domain load matches the symmetric full edge.
+    """
+    F = build_force_vector(nelx, nely, nelz, ndof)
+    if symmetry == "half-y":
+        nid0 = node_id0(nelx, 0, 0, nelx, nely, nelz)
+        F[3 * nid0 + 2] *= 0.5
     return F
 
 
@@ -127,17 +139,25 @@ def run(args):
         rmin = nelx / 36.0            # R=0.4cm on a 14.4cm (=nelx el) beam
         Emin = 1e-4
         print(f"[fig5] faithful: 3:1:1 domain, tip load, rmin={rmin:.2f} (R=0.4cm), Ersatz={Emin}")
-    si = args.si_schedule
+    opt_mode = "si" if (args.si_schedule and args.optimizer == "al") else args.optimizer
+    si = (opt_mode == "si")
+    use_so3 = bool(args.so3 or opt_mode in ("oc", "mma"))
     beta0 = 0.1 if si else 1.0
     cont_tol = 0.02 if si else 0.0
-    if si:
+    if opt_mode == "mma":
+        print("[opt] Svanberg MMA (general multi-constraint convex approx) + gimbal-lock-free SO(3)")
+    elif opt_mode == "oc":
+        print("[opt] coupled OC (exact volume bisection) + gimbal-lock-free SO(3) orientation")
+    elif si:
         print("[si] SI-exact schedule (Eq. S11/S12): mu*=1.25 every 5 iters, "
               "tau=0.99^k decay, xi0=0.1, continuation tol=0.02")
+    if use_so3 and opt_mode not in ("oc", "mma"):
+        print("[orient] gimbal-lock-free SO(3) exponential-map updates enabled")
     if args.symmetry == "half-y":
         print("[symmetry] half-y: solve half-width domain with u_y=0 on the x1-x3 center plane")
 
     F = (tip_load_force(nelx, nely, nelz, ndof, args.symmetry) if args.load == "tip"
-         else build_force_vector(nelx, nely, nelz, ndof))
+         else edge_load_force(nelx, nely, nelz, ndof, args.symmetry))
     load_info = load_summary(F, nelx, nely, nelz)
     print(f"[load] nonzero nodal loads: {load_info}")
     freedofs0, fixeddof0 = build_cantilever_supports(nelx, nely, nelz, ndof, args.symmetry)
@@ -148,7 +168,10 @@ def run(args):
         pad_vol = passive_z.sum() * passive_frac_value / (nelx * nely * nelz)
         print(f"[load-pad] passive elements={int(passive_z.sum())}, radius={args.load_pad_radius:g}, "
               f"Frac={passive_frac_value:g}, minimum volume contribution={pad_vol:.5f}")
-    H, Hs = build_filter(nelx, nely, nelz, rmin)
+    mirror_filter = (args.symmetry == "half-y")
+    H, Hs = build_filter(nelx, nely, nelz, rmin, mirror_y0=mirror_filter)
+    if mirror_filter:
+        print("[filter] y=0 mirror-symmetric density filter enabled for half-y domain")
 
     fea = SpinodalFEA(nelx, nely, nelz, F, freedofs0, H, Hs,
                       spinodal_class="columnar", use_pardiso=not args.no_pardiso,
@@ -164,12 +187,14 @@ def run(args):
         # rho=1 is the isotropic solid base, so f0 and the spinodal c share identical
         # continuation/convergence -> fair f/f0 (basic-OC simp_topopt under-converges).
         print("=" * 60, "\n[baseline] solid-isotropic via spinodal optimizer (rho=1)\n", "=" * 60, sep="")
+        fea.reset_gpu_warmstart()
         opt0 = OptOptions(
             volfrac=args.volfrac, rho_min=1.0, rho_max=1.0, optimize_density=False,
             move_z=0.05, move_frac=0.0, move_angle=0.0, Emin=Emin, angle_subiters=0,
             penal_steps=(1.0, 1.5, 2.0, 2.5, 3.0), penal_iters=(150, 100, 100, 50, 50),
             beta0=beta0, beta_add=0.5, beta_period=15, beta_max=25.0,
-            si_schedule=si, cont_tol=cont_tol,
+            optimizer=opt_mode, use_so3=False,
+            si_schedule=si, scale_dg=not args.no_scale_dg, cont_tol=cont_tol,
             passive_z=passive_z, passive_frac_value=1.0 if passive_z.any() else None,
             max_iter=args.maxiter, verbose=False,
         )
@@ -186,6 +211,7 @@ def run(args):
     summary = {"f0": f0}
     for case in cases:
         print("=" * 60, f"\n[spinodal] case = {case}\n", "=" * 60, sep="")
+        fea.reset_gpu_warmstart()
         if args.fig5:
             opt = OptOptions(
                 volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
@@ -193,7 +219,8 @@ def run(args):
                 move_z=0.05, move_frac=0.05, move_angle=0.25, Emin=Emin,
                 penal_steps=(1.0, 1.5, 2.0, 2.5, 3.0), penal_iters=(150, 100, 100, 50, 50),
                 beta0=beta0, beta_add=0.5, beta_period=15, beta_max=25.0,
-                si_schedule=si, cont_tol=cont_tol,
+                optimizer=opt_mode, use_so3=use_so3,
+                si_schedule=si, scale_dg=not args.no_scale_dg, cont_tol=cont_tol,
                 angle_subiters=30, angle_period=25, angle_phase_iter=150,
                 init_orient_from_stress=args.init_orient_from_stress,
                 passive_z=passive_z, passive_frac_value=passive_frac_value,
@@ -204,7 +231,8 @@ def run(args):
                 volfrac=args.volfrac, penal=args.penal,
                 rho_min=0.3, rho_max=0.7,
                 optimize_density=(case == "truss"),
-                beta0=beta0, si_schedule=si,
+                optimizer=opt_mode, use_so3=use_so3,
+                beta0=beta0, si_schedule=si, scale_dg=not args.no_scale_dg,
                 init_orient_from_stress=args.init_orient_from_stress,
                 passive_z=passive_z, passive_frac_value=passive_frac_value,
                 max_iter=args.maxiter,
@@ -214,12 +242,22 @@ def run(args):
         f = res["c"]
         ratio = f / f0
         verdict = "beats solid (f/f0<1)" if ratio < 1 else "porous trade-off (f/f0>1)"
-        frac_summary = _frac_summary(res["Frac"])
-        print(f"\n[spinodal:{case}] f = {f:.6e} | f/f0 = {ratio:.4f}  -> {verdict}")
-        print(f"[spinodal:{case}] Frac { _format_frac_summary(frac_summary) }")
+        solid_mask = res["rho_bar"] >= 0.5
+        frac_summary_all = _frac_summary(res["Frac"])
+        frac_summary_solid = _frac_summary(res["Frac"], mask=solid_mask)
+        mnd = _grayness_mnd(res["rho_bar"])
+        print(f"\n[spinodal:{case}] f = {f:.6e} | f/f0 = {ratio:.4f} | "
+              f"meanV = {float(np.mean(res['V'])):.4f} | M_nd = {100*mnd:.1f}%  -> {verdict}")
+        print(f"[spinodal:{case}] Frac (solid, n={int(solid_mask.sum())}): "
+              f"{_format_frac_summary(frac_summary_solid)}")
+        print(f"[spinodal:{case}] Frac (all elements): "
+              f"{_format_frac_summary(frac_summary_all)}")
         summary[case] = {"f": f, "ratio": ratio,
                          "mean_V": float(np.mean(res["V"])),
-                         "frac_summary": frac_summary}
+                         "grayness_mnd": mnd,
+                         "solid_count": int(solid_mask.sum()),
+                         "frac_summary": frac_summary_solid,
+                         "frac_summary_all": frac_summary_all}
 
         label = f"{case}{args.tag}"
         np.savez(
@@ -233,10 +271,18 @@ def run(args):
             history_change=np.array(res["history"]["change"]),
             history_beta=np.array(res["history"]["beta"]),
             history_penal=np.array(res["history"]["penal"]),
-            frac_min=frac_summary["min"], frac_max=frac_summary["max"],
-            frac_p10=frac_summary["p10"], frac_p50=frac_summary["p50"],
-            frac_p90=frac_summary["p90"], frac_hi065=frac_summary["hi065"],
-            frac_lo035=frac_summary["lo035"],
+            # legacy all-element keys preserved for backward compatibility
+            frac_min=frac_summary_all["min"], frac_max=frac_summary_all["max"],
+            frac_p10=frac_summary_all["p10"], frac_p50=frac_summary_all["p50"],
+            frac_p90=frac_summary_all["p90"], frac_hi065=frac_summary_all["hi065"],
+            frac_lo035=frac_summary_all["lo035"],
+            # solid-masked (rho_bar >= 0.5) physical Frac statistics + grayness
+            solid_frac_min=frac_summary_solid["min"], solid_frac_max=frac_summary_solid["max"],
+            solid_frac_p10=frac_summary_solid["p10"], solid_frac_p50=frac_summary_solid["p50"],
+            solid_frac_p90=frac_summary_solid["p90"], solid_frac_hi065=frac_summary_solid["hi065"],
+            solid_frac_lo035=frac_summary_solid["lo035"],
+            solid_count=int(solid_mask.sum()),
+            grayness_mnd=float(mnd),
             load_info=np.array(load_info, dtype=float),
             fixed_dof_count=int(fixeddof0.size),
             passive_z=passive_z.astype(np.uint8),
@@ -267,12 +313,26 @@ def run(args):
     for case in cases:
         s = summary[case]
         print(f"{case:6s}: f = {s['f']:.6e}  f/f0 = {s['ratio']:.4f}  "
-              f"meanV = {s['mean_V']:.4f}  Frac { _format_frac_summary(s['frac_summary']) }")
+              f"meanV = {s['mean_V']:.4f}  M_nd = {100*s['grayness_mnd']:.1f}%  "
+              f"Frac(solid) {_format_frac_summary(s['frac_summary'])}")
     return summary
 
 
-def _frac_summary(frac):
+def _grayness_mnd(rho_bar) -> float:
+    """Sigmund's measure of non-discreteness: 0 = crisp 0/1, 1 = all 0.5 gray."""
+    rb = np.asarray(rho_bar, dtype=float).ravel()
+    return float(np.mean(4.0 * rb * (1.0 - rb)))
+
+
+def _frac_summary(frac, mask=None):
     frac = np.asarray(frac, dtype=float).ravel()
+    if mask is not None:
+        mask = np.asarray(mask, dtype=bool).ravel()
+        frac = frac[mask]
+    if frac.size == 0:
+        return {"min": float("nan"), "max": float("nan"), "p10": float("nan"),
+                "p50": float("nan"), "p90": float("nan"),
+                "hi065": float("nan"), "lo035": float("nan")}
     p10, p50, p90 = np.percentile(frac, [10, 50, 90])
     return {
         "min": float(np.min(frac)),
@@ -333,10 +393,17 @@ def build_argparser():
     p.add_argument("--fig5", action="store_true",
                    help="faithful Adv.Mater.2022 Fig.5 setup (tip load, R=0.4cm, paper "
                         "p-continuation, additive beta->25, Ersatz 1e-4)")
+    p.add_argument("--optimizer", choices=["al", "si", "oc", "mma"], default="al",
+                   help="al=augmented Lagrangian (default); si=SI Eq.S11/S12 AL; "
+                        "oc=exact-volume coupled OC + SO(3); "
+                        "mma=Svanberg MMA (general multi-constraint) + SO(3)")
+    p.add_argument("--so3", action="store_true",
+                   help="use gimbal-lock-free so(3) exponential-map orientation updates "
+                        "(automatically enabled for --optimizer oc and --optimizer mma)")
     p.add_argument("--si-schedule", action="store_true",
-                   help="SI-exact AL schedule (Eq. S11/S12): unconditional mu*=1.25 every "
-                        "5 iters, tau=0.99^k step decay, xi0=0.1, per-step continuation "
-                        "tol=0.02; recommended together with --fig5")
+                   help="alias for --optimizer si (SI-exact AL schedule Eq. S11/S12)")
+    p.add_argument("--no-scale-dg", action="store_true",
+                   help="disable mesh-invariant dg normalization in AL/SI updaters (legacy behavior)")
     p.add_argument("--init-orient-from-stress", action="store_true",
                    help="seed columnar orientation from the principal-strain direction "
                         "of one initial solve instead of starting all angles at 0; "

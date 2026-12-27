@@ -1,26 +1,48 @@
 # spinodal_pytopo3d
 
-CPU/GPU-capable Python reproduction of the **spinodal multiscale
-compliance-minimization cantilever** from Senhora, Sanders & Paulino,
-*Optimally-Tailored Spinodal Architected Materials for Multiscale Design and
-Manufacturing*, **Adv. Mater. 2022** (Fig. 5), built on the
+CPU/GPU-capable Python framework for **spinodal & continuous-angle spinodoid
+multiscale compliance-minimization topology optimization**, built on the
 [PyTopo3D](PyTopo3D-main) finite-element backbone.
 
-This implementation intentionally starts with the paper's dominant cantilever
-case: a single **columnar** spinodal class. Each element optimizes:
+It supports two complementary workflows:
 
-- macro presence `z` with density filtering, Heaviside projection, and SIMP;
-- spinodal solid fraction `Frac` in `[0.3, 0.7]` (not filtered);
-- orientation angles `(alpha, beta, gamma)`.
+1. **Single-class columnar spinodal cantilever & 3D MBB beam** reproducing
+   Senhora, Sanders & Paulino, *Optimally-Tailored Spinodal Architected
+   Materials for Multiscale Design and Manufacturing*, **Adv. Mater. 2022**
+   (Fig. 5), with legacy AL, SI Eq. S11/S12, exact-volume coupled OC, and
+   **Svanberg MMA + gimbal-lock-free $\text{SO}(3)$** optimizers.
+2. **Continuous-angle data-driven spinodoid metamaterial pipeline** inspired by
+   Kumar et al. (*Nat. Commun.* 2020) and Zheng, Kumar & Kochmann (*CMAME*
+   2021): parametric 3D GRF unit-cell generator (`(rho, theta1, theta2, theta3,
+   alpha, beta, gamma)`), verified 3D PBC homogenization solver (PyPardiso
+   direct & FFT-preconditioned matrix-free PCG), $N=32^3$ multi-realization
+   homogenized database, strictly-SPD $S_3$-equivariant neural surrogate with
+   exact 4D Jacobian, single- & multi-loadcase continuous-$(\theta_1, \theta_2,
+   \theta_3)$ multiscale topology optimization, seamless continuous-$\theta$
+   GRF 3D microstructure embedding, binary STL export, and 1-bit DLP/SLA print
+   slices.
 
-The element constitutive matrix is assembled from the homogenized material data:
+In the single-class workflow, each element optimizes macro presence `z`
+(filtered + Heaviside + SIMP), spinodal solid fraction `Frac` in `[0.3, 0.7]`,
+and 3D orientation (`(alpha, beta, gamma)` or `U in SO(3)`):
 
 ```text
-D_e = E_SIMP(z_bar) * N(alpha,beta,gamma)^T * D^H_columnar(Frac) * N(alpha,beta,gamma)
+D_e = E_SIMP(z_bar) * N(U_e)^T * D^H_columnar(Frac) * N(U_e)
 ```
 
-Optimization uses homogenized stiffness tensors only. Explicit GRF spinodal
-pores are generated later for rendering/STL/slicing.
+In the continuous-angle workflow, every element additionally optimizes the
+three continuous wave-vector cone half-angles `(theta1, theta2, theta3)` in
+`[0, 90]^3 deg` (subject to `theta1 + theta2 + theta3 >= 30 deg`), allowing
+lamellar, columnar, cubic, isotropic, and hybrid morphologies to emerge and
+morph continuously across the 3D domain:
+
+```text
+D_e = E_SIMP(z_bar) * N(U_e)^T * C^H_surrogate(Frac, theta1, theta2, theta3) * N(U_e)
+```
+
+Optimization uses homogenized stiffness tensors only. Explicit GRF spinodal /
+spinodoid pores are generated later for rendering, STL export, and layer
+slicing.
 
 ## Results
 
@@ -362,13 +384,153 @@ single, watertight body:
     spinodal_pytopo3d/results/cantilever_truss_64.npz --m 1.5 --declutter --save-stl truss.stl
 ```
 
+## Optimizer, Physics & Post-Processing Upgrades
+
+Beyond the original Fig. 5 reproduction, the core single-class codebase includes
+the following verified engineering upgrades:
+
+1. **Physics & symmetry fixes**:
+   - `simp_baseline.py` now uses `isotropic_unit_KE` from `fea_element.py`
+     (fixing the 35.84x compliance mismatch from mixing PyTopo3D's x-first
+     `lk_H8` with y-first `build_edof`; gated by `_bar_check.py`).
+   - `fast_filter.py` supports exact mirror-symmetric boundary filtering
+     (`mirror_y0=True`, `mirror_x0=True`) for half-domain cantilevers and
+     quarter-symmetry 3D MBB beams (`_filter_check.py`, `_sym_check.py`).
+   - `run_cantilever.py` reports solid-masked (`rho_bar >= 0.5`) `Frac`
+     statistics and Sigmund's grayness measure `M_nd` alongside legacy keys.
+2. **Svanberg MMA, Coupled OC & Gimbal-Lock-Free `SO(3)`**:
+   - `mma.py` implements Krister Svanberg's primal-dual interior-point
+     `MMASolver` supporting arbitrary nonlinear inequality constraints and
+     sign-indefinite sensitivities (`_mma_check.py`).
+   - `spinodal_material.py` & `optimizer.py` add Lie-algebra exponential-map
+     rotation updates `U_{k+1} = exp([dw]_x) U_k` (`RiemannianSO3Updater`,
+     eliminating Euler gimbal lock at `beta = +-pi/2`; gated by `_so3_check.py`)
+     plus unbiased isotropic principal-stress initialization
+     (`SpinodalFEA.isotropic_principal_frame`).
+   - `ALGradientUpdater` and `SIGradientUpdater` normalize constraint gradients
+     (`scale_dg=True`) for mesh-size invariance, and `--optimizer {al,si,oc,mma}`
+     selects the optimization scheme cleanly.
+3. **3D MBB Beam & Upgraded Visualization/Manufacturing Pipeline**:
+   - `run_mbb.py` adds a quarter-symmetry 3D MBB beam benchmark (`mirror_x0` +
+     `mirror_y0`, line or point mid-span load, MMA+`SO(3)` default).
+   - `render_spinodal.py` uses exact $C^1$ variance-normalized smoothstep GRF
+     blending across cell boundaries, void-block skipping, exact `SO(3)`
+     conjugate mirroring (`mirror_fields_y`, `mirror_fields_x`), and
+     6-connectivity + boundary-closed `extract_largest()` decluttering.
+   - `render_streamlines.py` uses nematic structure-tensor smoothing and
+     vectorized bidirectional RK4 tracing (`--mirror-y`, `--mirror-x`).
+   - `slice_print.py` supports `--mirror-y` and fast 1-bit Pillow PNG slicing;
+     `export.py` supports `--mirror-y` and structured VTK ImageData (`--vti`).
+
+## Continuous-Angle Data-Driven Spinodoid Pipeline
+
+Inspired by Kumar et al. (*Nat. Commun.* 2020) and Zheng, Kumar & Kochmann
+(*CMAME* 2021), the discrete 4-class spinodoid library is generalized into a
+**continuous 4D material space** `(rho, theta1, theta2, theta3)` with
+`rho in [0.3, 0.7]` and cone half-angles `theta_k in [0, 90] deg`
+(`theta1 + theta2 + theta3 >= 30 deg`), unifying all four classic classes
+(`isotropic=(90,90,90)`, `cubic=(30,30,30)`, `columnar=(30,30,0)`,
+`lamellar=(0,30,0)`) and every smooth anisotropic hybrid between them.
+
+### 1. Parametric Spinodoid Unit Cell Generator (`spinodoid_rve.py`)
+
+Generates triply-periodic (3D IFFT on integer reciprocal-lattice shells,
+`periodic=True`) or arbitrarily rotated (`(alpha, beta, gamma)`,
+`periodic=False`) spinodoid RVEs, renders 3D isosurfaces via PyVista, exports
+STL/PLY, and optionally computes live homogenized moduli:
+
+```powershell
+py -3.13 -m spinodal_pytopo3d.spinodoid_rve `
+    --rho 0.45 --thetas 45 18 0 --angles 15 25 10 --homogenize --out cell.png
+```
+
+### 2. Verified 3D PBC Homogenization Solver (`homogenization.py`)
+
+Computes the exact 6x6 homogenized elasticity tensor `C^H` in repository Voigt
+order `[xx, yy, zz, yz, xz, xy]` on cubic `N^3` H8 voxel grids via two
+mathematically identical solvers:
+
+- `solver="direct"`: periodic-DOF sparse direct solve (`PyPardiso` / SciPy);
+- `solver="fft_pcg"` (default): matrix-free 6-RHS PCG preconditioned by the
+  exact discrete periodic homogeneous inverse `K_0^{-1}` in 3D real-FFT space
+  (`scipy.fft.rfftn/irfftn`), with contiguous BLAS matvec and active-RHS column
+  deflation.
+
+Independently validated by `_homo_check.py` across 5 gates: uniform solid
+(`1.17e-15`), `fft_pcg` vs `direct` (`2.97e-14`), exact 1D periodic laminate
+(all 9 orthotropic constants `1.08e-15`), SPD + Voigt-Reuss/Hashin-Shtrikman
+bounds, 90-degree voxel rotation permutation invariance (`5.55e-17`), and
+cross-check of all 4 classic classes against `materials/coefficients_3d.mat`.
+
+### 3. `N=32^3` Database & SPD `S3`-Equivariant Surrogate (`surrogate.py`)
+
+Parallel multi-core PBC sampling on the ordered simplex
+`0 <= theta1 <= theta2 <= theta3 <= 90` with 6x `S3` axis-permutation
+augmentation and density-adaptive multi-realization averaging (`4` realizations
+for `rho <= 0.42`, `2` for `rho > 0.42`, wavenumber `k = 5.5`), plus an
+independent held-out test set:
+
+- Prebuilt databases: `materials/spinodoid_db_n32.npz` (715 `S3`-augmented
+  train + 24 unseen test @ `N=32^3`) and `materials/spinodoid_db_n24.npz`
+  (730 train + 24 test @ `N=24^3`).
+- Pure NumPy/SciPy 2-hidden-layer `tanh` MLP with a **Cholesky log-diagonal
+  output head** (guarantees strict positive-definiteness `C^H > 0` everywhere),
+  **exact `S3` Reynolds group averaging** (equivariance to `1.11e-16`), and
+  **exact analytic 4D Jacobian** `dC^H / d(rho, theta1, theta2, theta3)`
+  (gated vs FD to `2.34e-10` in `_surrogate_check.py`).
+- Pretrained weights: `materials/spinodoid_surrogate.npz` (default = upgraded
+  `N=32^3` `(40, 40)` model; `spinodoid_surrogate_n24.npz` and
+  `spinodoid_surrogate_n32.npz` preserved for comparison).
+
+Out-of-sample benchmark on the unseen `N=32^3` test set (`n = 24`):
+
+| surrogate version | MLP hidden | test `R^2` | test rel. Frob err | low-density (`rho <= 0.45`) rel. Frob | `min_eig(C^H)` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `N=24^3` (2 realizations, `k=4.5`) | `(32, 32)` | `0.99509` | `5.37%` | `10.38%` | `0.01299` |
+| **`N=32^3` (2–4 realizations, `k=5.5`)** | **`(40, 40)`** | **`0.99722`** | **`4.00%` (-25.5%)** | **`7.24%` (-30.3%)** | **`0.01779`** |
+
+### 4. Continuous Multiscale TopOpt, Multi-Loadcase, STL & Slices (`continuous_fea.py`, `run_continuous_spinodoid.py`)
+
+`ContinuousSpinodoidFEA` + `optimize_continuous` jointly optimize
+`[z, Frac, theta1/90, theta2/90, theta3/90]` via Svanberg MMA (with closed-form
+Euclidean projection onto `theta1 + theta2 + theta3 >= 30 deg` and spatial
+`theta` filtering) and local frames `U_e in SO(3)` via `RiemannianSO3Updater`,
+supporting both single-loadcase and multi-loadcase problems (single PyPardiso
+factorization per iteration, automatic initial-energy load balancing).
+`build_continuous_spinodoid_surface`, `export_continuous_stl`, and
+`export_continuous_slices` embed spatially varying `(rho, theta1, theta2,
+theta3, U)` into seamless $C^1$ variance-normalized 3D GRF meshes, binary STLs,
+and 1-bit DLP/SLA print slices.
+
+Verified 3D multiscale benchmarks (same surrogate, MMA+`SO(3)` & continuation):
+
+| benchmark (effective full domain) | `volfrac` | Fixed Iso `f/f0` | Fixed Col `f/f0` | Fixed Lam `f/f0` | **Continuous `f/f0`** | vs Fixed Col | discovered morphology mix |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 3D Cantilever (`36x16x16`, tip load) | `0.10` | `1.478` | `1.124` | `1.159` | **`1.093`** | `-2.75%` | `70.4% Col + 29.6% Lam` (columnar flanges + lamellar web) |
+| 3D MBB Beam (`96x16x16`, line load, `N=32^3`) | `0.08` | `1.430` | `1.029` | `0.995` | **`0.980`** | `-4.80%` | `84.6% Col + 15.4% Lam` (columnar truss + lamellar gussets) |
+| 3D Bending + Torsion (`32x12x12`, 2-RHS, `N=32^3`) | `0.14` | `1.219` | `0.957` | `0.877` | **`0.859`** | `-10.22%` | `91.0% Lam + 9.0% Col` (lamellar torsion box + columnar root) |
+
+```powershell
+# High-resolution 3D MBB beam (96x16x16 full) + printable STL & 1-bit print slices
+py -3.13 -m spinodal_pytopo3d.run_continuous_spinodoid `
+    --problem mbb --nelx 48 --nely 8 --nelz 16 --volfrac 0.08 --rmin 1.6 `
+    --maxiter 160 --load edge --symmetry quarter --compare `
+    --save-stl --slice-dir spinodal_pytopo3d/results/mbb_slices --spc 5 --m-wave 1.6 --cell-mm 2.0
+
+# Multi-loadcase 3D Bending + Torsion box beam (32x12x12 full) + watertight STL & slices
+py -3.13 -m spinodal_pytopo3d.run_continuous_spinodoid `
+    --problem bend_torsion --nelx 32 --nely 12 --nelz 12 --volfrac 0.14 --rmin 1.5 `
+    --maxiter 150 --compare `
+    --save-stl --slice-dir spinodal_pytopo3d/results/bt_slices --spc 6 --m-wave 1.15 --cell-mm 3.0
+```
+
 ## Setup
 
 From the repository root:
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install numpy scipy scikit-learn matplotlib trimesh scikit-image pyvista pypardiso
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Optional GPU solve:
@@ -472,38 +634,66 @@ microstructure volume is approximately `Frac`.
 
 | file | role |
 | --- | --- |
-| `fea_element.py` | H8 B-matrix and anisotropic per-element stiffness |
-| `spinodal_material.py` | `D^H(Frac)` polynomial, Voigt rotation, analytic derivatives |
+| `fea_element.py` | H8 B-matrix, isotropic `isotropic_unit_KE`, and anisotropic per-element stiffness |
+| `spinodal_material.py` | `D^H(Frac)` polynomial, Voigt/Bond rotation, Lie-algebra `so(3)` / Rodrigues ops, principal-stress frames |
 | `interpolation.py` | macro SIMP + Heaviside projection |
-| `spinodal_fea.py` | assembly, solve, compliance, and sensitivities |
-| `optimizer.py` | augmented-Lagrangian updates (legacy + SI Eq. S10-S12 schedules) and angle sub-iterations |
-| `fast_filter.py` | vectorized density-filter builder (drop-in for PyTopo3D's `build_filter`) |
-| `simp_baseline.py` | standalone solid-isotropic SIMP/OC baseline |
-| `run_cantilever.py` | driver and result serialization |
-| `render_spinodal.py` | embedded GRF microstructure rendering and STL export |
-| `render_streamlines.py` | stiff-axis streamline rendering |
-| `slice_print.py` | layer-wise binary slice generation |
+| `spinodal_fea.py` | single-class assembly, CPU/GPU solve, compliance, sensitivities, isotropic principal-frame seeding |
+| `mma.py` | Svanberg primal-dual interior-point `MMASolver` for general multi-constraint optimization |
+| `optimizer.py` | `ALGradientUpdater`, `SIGradientUpdater`, coupled `OC+SO(3)`, `MMA+SO(3)`, and `RiemannianSO3Updater` |
+| `fast_filter.py` | vectorized density-filter builder with optional `mirror_y0` / `mirror_x0` symmetry |
+| `simp_baseline.py` | standalone solid-isotropic SIMP/OC baseline (using exact y-first `isotropic_unit_KE`) |
+| `run_cantilever.py` | single-class cantilever driver (`--optimizer {al,si,oc,mma}`, `--so3`, `--symmetry half-y`) |
+| `run_mbb.py` | quarter/half/full 3D spinodal MBB beam driver (`MMA+SO(3)` default) |
+| `spinodoid_rve.py` | parametric continuous-angle GRF spinodoid unit-cell generator (periodic IFFT & rotated) + 3D PyVista render |
+| `homogenization.py` | 3D PBC asymptotic homogenization solver (`direct` PyPardiso & `rfftn`-preconditioned `fft_pcg`) |
+| `surrogate.py` | checkpointed parallel 3D PBC database sampler (`S3` augmented) + strictly-SPD `S3`-equivariant neural surrogate |
+| `continuous_fea.py` | continuous-`(rho, theta1, theta2, theta3, U)` single/multi-loadcase FEA, MMA+`SO(3)` optimizer, seamless continuous-`theta` GRF embedding, binary STL & 1-bit slice export |
+| `run_continuous_spinodoid.py` | CLI driver for continuous-angle multiscale cantilever, 3D MBB, and multi-loadcase bending+torsion benchmarks |
+| `render_spinodal.py` | seamless $C^1$ variance-normalized GRF microstructure rendering, `SO(3)` mirroring, decluttering & STL export |
+| `render_streamlines.py` | nematic-smoothed bidirectional RK4 stiff-axis streamline rendering (`--mirror-y`, `--mirror-x`) |
+| `slice_print.py` | layer-wise 1-bit binary slice generation (`--mirror-y`) |
+| `export.py` | VTK / VTI / STL standalone export (`--mirror-y`) |
+| `visualize.py` | quick matplotlib diagnostics for saved `.npz` fields |
+
+Precomputed material assets in `materials/`:
+
+| file | contents |
+| --- | --- |
+| `coefficients_3d.mat` | original 4-class spinodal polynomial coefficients (Senhora 2022) |
+| `spinodoid_db_n32.npz` | `N=32^3` multi-realization (`k=5.5`) 3D PBC dataset (715 `S3` train + 24 unseen test) |
+| `spinodoid_db_n24.npz` | `N=24^3` 3D PBC dataset (730 `S3` train + 24 unseen test) |
+| `spinodoid_surrogate.npz` | default pretrained strictly-SPD `S3`-equivariant MLP (`N=32^3`, `(40, 40)`, test `R^2=0.9972`) |
+| `spinodoid_surrogate_n32.npz` | explicit copy of the `N=32^3` `(40, 40)` surrogate weights |
+| `spinodoid_surrogate_n24.npz` | snapshot of the earlier `N=24^3` `(32, 32)` surrogate weights for regression/ablation |
 
 ## Self-Tests
 
 ```powershell
-.\.venv\Scripts\python.exe spinodal_pytopo3d\fea_element.py
-.\.venv\Scripts\python.exe spinodal_pytopo3d\spinodal_material.py
-.\.venv\Scripts\python.exe -m spinodal_pytopo3d._fd_check
-.\.venv\Scripts\python.exe -m spinodal_pytopo3d._micro_check
-.\.venv\Scripts\python.exe -m spinodal_pytopo3d._rot_check
-.\.venv\Scripts\python.exe -m spinodal_pytopo3d._bar_check
-.\.venv\Scripts\python.exe -m spinodal_pytopo3d._filter_check
-.\.venv\Scripts\python.exe -m spinodal_pytopo3d._sym_check
+# Core FEA, rotation, filter, symmetry & single-class optimizer gates
+py -3.13 spinodal_pytopo3d\fea_element.py
+py -3.13 spinodal_pytopo3d\spinodal_material.py
+py -3.13 -m spinodal_pytopo3d._fd_check
+py -3.13 -m spinodal_pytopo3d._micro_check
+py -3.13 -m spinodal_pytopo3d._rot_check
+py -3.13 -m spinodal_pytopo3d._bar_check
+py -3.13 -m spinodal_pytopo3d._filter_check
+py -3.13 -m spinodal_pytopo3d._sym_check
+py -3.13 -m spinodal_pytopo3d._so3_check
+py -3.13 -m spinodal_pytopo3d._mma_check
+
+# Continuous-angle spinodoid RVE, homogenization, surrogate & multiscale FEA gates
+py -3.13 -m spinodal_pytopo3d._homo_check
+py -3.13 -m spinodal_pytopo3d._surrogate_check
+py -3.13 -m spinodal_pytopo3d._continuous_check
 ```
 
 Validated checks include H8 stiffness agreement with PyTopo3D `lk_H8`, material
 and rotation finite-difference checks, full FEA sensitivity finite differences,
 the manufacturing level-set solid-fraction convention, the Eq. S4 columnar
-wave-vector cone restriction, the density-filter builder (bit-exact vs a
-brute-force reference), and the half-domain symmetry model (machine-precision
-displacement equivalence vs the full domain). `_rot_check`
-cross-validates the assembly's Voigt/Bond rotation against an independent
-4th-order tensor rotation (`np.einsum`): exact equivalence at random oblique
-angles, isotropy invariance of the solid, and the 90-degree stiff-axis swap
-consistent with `stiff_axis() = U[:,2]`.
+wave-vector cone restriction, the mirror-symmetric density-filter builder
+(bit-exact vs brute-force reference), half-domain symmetry equivalence,
+gimbal-lock-free `so(3)` derivatives (`_so3_check`), Svanberg MMA benchmark &
+multi-constraint KKT convergence (`_mma_check`), 5-gate 3D PBC homogenization
+verification (`_homo_check`), SPD + exact `S3` equivariance + analytic 4D
+Jacobian (`_surrogate_check`), and 5-gate continuous single/multi-loadcase
+6-field FEA sensitivities + GRF density conservation (`_continuous_check`).
