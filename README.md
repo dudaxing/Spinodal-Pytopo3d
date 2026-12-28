@@ -257,7 +257,8 @@ py -3.13 -m spinodal_pytopo3d.postprocess_continuous `
 
 除默认的“4 维局部代理模型 + 解析 Bond 旋转”之外，仓库现提供完整的 **7 维直接旋转单胞工作流**（[`surrogate7d.py`](spinodal_pytopo3d/surrogate7d.py)、[`continuous_fea7d.py`](spinodal_pytopo3d/continuous_fea7d.py)）：在生成单胞阶段即把三维取向 `(alpha, beta, gamma)` 纳入周期 RVE 均匀化，直接学习全局各向异性 21 分量弹性矩阵 `C^H_global(rho, theta1, theta2, theta3, U)`，无需 VAE 降维：
 
-- **无奇异取向编码与精确对称性**：输入采用三个局部锥轴的向列相张量 `Q_k = u_k u_k^T`（22 维特征，消除欧拉角万向锁与四元数双覆盖），通过 6 置换 Reynolds 平均精确满足 24 元八面体轴重标不变性（误差 `3.62e-16`）；输出采用 21 参数对数对角 Cholesky 头保证严格正定（SPD），并提供对 `(rho, theta1..3, so(3) omega)` 的精确前向模式解析梯度（有限差分误差 `6.24e-10`）。
+- **无奇异取向编码与精确对称性**：输入采用三个局部锥轴的向列相张量 `Q_k = u_k u_k^T`（22 维特征，消除欧拉角万向锁与四元数双覆盖），通过 6 置换 Reynolds 平均精确满足 24 元八面体轴重标不变性（误差 `3.62e-16`）；输出采用 21 参数对数对角 Cholesky 头（含与截断边界精确一致的雅可比掩码）保证严格正定（SPD），并提供对 `(rho, theta1..3, so(3) omega)` 的精确前向模式解析梯度（有限差分误差 `6.24e-10`，饱和区 `1.12e-09`）。
+- **全 GPU 显存驻留管线与多物理场/应力/避障深度融合**：[`surrogate7d.py`](spinodal_pytopo3d/surrogate7d.py) 提供 CuPy FP64 批量推理与梯度收缩（`predict_gpu`、`contract_grad_gpu`），[`continuous_fea7d.py`](spinodal_pytopo3d/continuous_fea7d.py) 全面打通全 GPU 驻留装配/块 Jacobi PCG/灵敏度管线（在 NVIDIA RTX 5000 Ada 上，较原“CPU 代理+GPU 求解”混合路径在 `36x8x16` 上提速 **`8.62×`** [`490.3 → 56.9 ms/step`]、在 `72x12x24` 上提速 **`8.03×`** [`2265.3 → 282.0 ms/step`]，FP64 一致性 `~2e-13`）；同时与 [`multiphysics.py`](spinodal_pytopo3d/multiphysics.py) 及 [`design_domain.py`](spinodal_pytopo3d/design_domain.py) 原生融合，完整支持 `--surrogate7d --max-stress` 精确伴随 P-norm 应力双约束 MMA（含精确 `ds_domega` 与 Rockafellar–Wets 不等式增广拉格朗日耦合）、热-力耦合（`ThermoMechanicalSpinodoidFEA`）及 `--domain-config` 通用避障域。
 - **数据库与精度实测**（`materials/spinodoid_db7d_n32.npz`，`N=32^3`, `k=5.5`，1,000 组训练 × 2 次实现 + 64 组独立留出旋转测试 × 4 次实现 + 未旋转对照，共 2,512 次均匀化；`hidden=(96,96)`, `wd=2e-7`）：
   - 学习曲线：`n=250` → `5.40%`、`n=500` → `4.54%`、`n=1000` → **`4.11%`**（中位数 **`3.35%`**，接近 4 维+解析旋转的 `3.77%` 及未旋转精确单胞旋转下界 `3.54%`，4 次实现真值噪声底 `2.13%`）；
   - 全局旋转等变偏差 `||C(Q U) - Q*C(U)||_F / ||C||_F`：均值 `3.61%` / 最大 `11.19%`（对比 4 维解析旋转精确 `~1e-16`）。
@@ -275,7 +276,7 @@ py -3.13 -m spinodal_pytopo3d.postprocess_continuous `
 py -3.13 -u -m spinodal_pytopo3d.surrogate7d build --n-train 1000 --n-test 64 --workers 24
 py -3.13 -u -m spinodal_pytopo3d.surrogate7d train
 
-# 2. 在连续角多尺度拓扑优化中启用 7D 代理模型
+# 2. 在连续角多尺度拓扑优化中启用 7D 代理模型（全 GPU 驻留，支持 --max-stress / --domain-config）
 py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
     --problem cantilever --nelx 36 --nely 8 --nelz 16 --volfrac 0.10 --maxiter 180 `
     --load tip --symmetry half-y --use-gpu --surrogate7d --tag _bench7d
@@ -543,9 +544,9 @@ py -3.13 -m spinodal_pytopo3d.slice_print `
 | `spinodoid_rve.py` | 参数化连续角 GRF 旋节线单胞生成器（周期 IFFT 与任意旋转）+ PyVista 三维渲染 |
 | `homogenization.py` | 3D PBC 渐近均匀化求解器（`direct` PyPardiso 与 `rfftn` 预处理 `fft_pcg`） |
 | `surrogate.py` | 断点续算并行 3D PBC 数据库采样器（`S3` 增强）+ 严格 SPD 的 `S3` 等变 MLP（含分块前向模式 BLAS 雅可比） |
-| `surrogate7d.py` | 7 维旋转周期 RVE 数据库采样器 + 严格 SPD、24 元八面体不变 7D 全局刚度代理模型（含精确 7 维解析雅可比） |
-| `continuous_fea.py` | 连续变量 `(rho, theta1..3, U)` 单/多工况 FEA（`np.bincount` + FP64 GPU PCG）、MMA+`SO(3)` 优化、无缝连续角 GRF 嵌入、二进制 STL 与 1-bit 切片导出 |
-| `continuous_fea7d.py` | 接入 `SpinodoidSurrogate7D` 的 7D 连续角多尺度有限元与交叉评估模块（`--surrogate7d`） |
+| `surrogate7d.py` | 7 维旋转周期 RVE 数据库采样器 + 严格 SPD、24 元八面体不变 7D 全局刚度代理模型（含 CPU/GPU FP64 `predict_gpu`/`contract_grad_gpu` 与截断精确雅可比） |
+| `continuous_fea.py` | 连续变量 `(rho, theta1..3, U)` 单/多工况 FEA（全 GPU 驻留 + 块 Jacobi PCG）、MMA+`SO(3)`（Rockafellar–Wets 应力 AL 耦合）、无缝连续角 GRF 嵌入、STL 与切片导出 |
+| `continuous_fea7d.py` | 接入 `SpinodoidSurrogate7D` 的全 GPU 驻留 7D 连续角多尺度 FEA，原生兼容应力双约束 MMA、热-力耦合与避障设计域（`--surrogate7d`） |
 | `run_continuous_spinodoid.py` | 连续角多尺度悬臂梁（`--fig5`）、三维 MBB 与多工况弯曲+扭转基准算例命令行驱动 |
 | `render_spinodal.py` | `C^1` 方差归一化 GRF 微结构无缝渲染、`SO(3)` 镜像、去碎渣与 STL 导出 |
 | `render_streamlines.py` | 向列相平滑双向 RK4 主刚度轴流线渲染（`--mirror-y`, `--mirror-x`, `--axis-mode`） |
@@ -553,7 +554,7 @@ py -3.13 -m spinodal_pytopo3d.slice_print `
 | `export.py` | VTK / VTI / STL 独立导出工具（`--mirror-y`, `--mirror-x`，自动导出连续角 `theta1..3` 与构型分类） |
 | `verify_microstructure.py` | 全尺度嵌入微结构无矩阵 27 点 GPU/CPU H8 有限元宏微观闭环校验 |
 | `design_domain.py` | 通用三维设计域与 JSON 配置（圆柱/球体/长方体/体素障碍空洞 `passive_void`、被动实体与自定义多工况边界） |
-| `multiphysics.py` | 3D PBC 标量热传导均匀化（CPU/GPU）、可微热导率模型、热-力耦合多尺度优化与精确伴随 P-norm 应力双约束 MMA（`m=2`） |
+| `multiphysics.py` | 3D PBC 标量热传导均匀化（CPU/GPU）、可微热导率模型、热-力耦合多尺度优化与精确伴随 P-norm 应力双约束 MMA（`m=2`，同时原生支持 4D 与 7D 代理及 `ds_domega`） |
 | `dfam_audit.py` | 面向增材制造（DFAM）可打印性审计（封闭残液腔室、EDT 壁厚分布、悬垂面占比与边界保护壳 CSG） |
 | `postprocess_continuous.py` | 连续角统一后处理与逐层流式 1-bit DLP/SLA 切片器（支持 GPU、边界壳、DFAM 审计与 STL 导出） |
 | `visualize.py` | `.npz` 场文件快速 matplotlib 诊断绘图 |
@@ -597,8 +598,8 @@ py -3.13 -m spinodal_pytopo3d._step2_check
 py -3.13 -m spinodal_pytopo3d._step3_check
 py -3.13 -m spinodal_pytopo3d._surrogate7d_check
 
-# 或通过 pytest 一键运行全部 17 项门禁
+# 或通过 pytest 一键运行全部 17 项门禁 + 6 项专项回归测试（共 23 项）
 pytest
 ```
 
-全部 17 套自测脚本覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理雅可比、单/多工况 6 场连续 FEA 灵敏度、连续角 GRF 实体体积守恒验证、Step 1–3 新增的 GPU 全驻留求解/宏微闭环/多物理场/DFAM/流式切片验证，以及 7D 旋转单胞代理模型的 24 元八面体不变性、7 维解析雅可比与有限元灵敏度验证。
+全部 17 套自测脚本与 [`tests/test_regressions.py`](tests/test_regressions.py) 中的 6 项专项回归测试覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性与紧界内点守恒、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理截断雅可比、单/多工况 6 场连续 FEA 灵敏度、连续角 GRF 实体体积守恒验证、Step 1–3 新增的 GPU 全驻留求解/宏微闭环/多物理场/DFAM/流式切片验证、Rockafellar–Wets 失活应力 AL 截断，以及 7D 旋转单胞代理模型的 24 元八面体不变性、截断雅可比、全 GPU 驻留装配、7D 精确伴随应力双约束 MMA（含 GPU 伴随与 `ds_domega`）及 7D 热-力耦合与避障域端到端验证。

@@ -13,8 +13,9 @@ inside `optimize_continuous` (MMA on [z, Frac, theta] + Riemannian SO(3)):
     surrogate's exact forward-mode Jacobian contracted with the Gauss-point strain
     second moments M_e = sum_l w_l sum_g eps_g eps_g^T (no (n,7,6,6) storage).
 
-Assembly runs on the CPU; when `use_gpu=True` the reduced system is still solved
-by the GPU block-Jacobi PCG (Kff values are uploaded each solve).
+When `use_gpu=True` (`_gpu_full=True`), 7D surrogate inference (`predict_gpu`),
+CSR stiffness assembly (`_assemble_kff_gpu`), block-Jacobi GPU PCG solve, and
+sensitivity contraction (`contract_grad_gpu`) all execute directly on the GPU.
 """
 
 from __future__ import annotations
@@ -40,8 +41,6 @@ class ContinuousSpinodoidFEA7D(ContinuousSpinodoidFEA):
         if isinstance(surrogate7d, (str, Path)):
             surrogate7d = SpinodoidSurrogate7D.load(surrogate7d)
         self.surrogate7d = surrogate7d
-        # CPU assembly (material depends on U); keep GPU PCG for the linear solve.
-        self._gpu_full = False
 
     def macro_material_cache_cont(self, z, Frac, t1, t2, t3, params: SpinodalParams,
                                   filter_theta: bool = True):
@@ -66,32 +65,64 @@ class ContinuousSpinodoidFEA7D(ContinuousSpinodoidFEA):
         th = np.column_stack([t1_p, t2_p, t3_p])
         U_rot = np.asarray(U_rot, dtype=np.float64).reshape(nele, 3, 3)
 
-        CH = self.surrogate7d.predict(Frac, th, U_rot)                 # global frame
-        D_all = E_simp[:, None, None] * CH
-        elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = np.bincount(
-            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
-        )
-        fd = self.freedofs0
-        U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
-        U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
+        if self._gpu and getattr(self, "_gpu_full", False):
+            cp = self._cp
+            E_g = cp.asarray(E_simp, dtype=cp.float64)
+            CH_g = self.surrogate7d.predict_gpu(Frac, th, U_rot)
+            D_all_g = E_g[:, None, None] * CH_g
+            self._assemble_kff_gpu(D_all_g)
 
-        ce0 = np.zeros(nele, dtype=np.float64)
-        M = np.zeros((nele, 6, 6), dtype=np.float64)
-        c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
-        eps_first = None
-        for l in range(self.n_lc):
-            wl = float(self.load_weights[l])
-            eps = np.einsum("gsd,ed->egs", self.B_int, U_all[self.edof0, l], optimize=True)
-            if l == 0 and return_strain:
-                eps_first = eps.mean(axis=1)
-            ce0_l = np.einsum("egi,eij,egj->e", eps, CH, eps, optimize=True)
-            c_per_lc[l] = float(np.sum(E_simp * ce0_l))
-            ce0 += wl * ce0_l
-            M += wl * np.einsum("egi,egj->eij", eps, eps, optimize=True)
-        c = float(np.sum(E_simp * ce0))
+            U_all_g = cp.zeros((self.ndof, self.n_lc), dtype=cp.float64)
+            U_all_g[self._fd_g, :] = self._solve_multi_free_gpu_dev(self._F_multi_fd_g)
 
-        G = self.surrogate7d.contract_grad(Frac, th, U_rot, M)         # (nele, 7)
+            ce0_g = cp.zeros(nele, dtype=cp.float64)
+            M_g = cp.zeros((nele, 6, 6), dtype=cp.float64)
+            c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
+            eps_first = None
+            for l in range(self.n_lc):
+                wl = float(self.load_weights[l])
+                Ue_g = U_all_g[self._edof0_g, l]
+                eps_g = cp.einsum("gsd,ed->egs", self._B_int_g, Ue_g)
+                if l == 0 and return_strain:
+                    eps_first = cp.asnumpy(eps_g.mean(axis=1))
+                ce0_l_g = cp.einsum("egi,eij,egj->e", eps_g, CH_g, eps_g)
+                c_per_lc[l] = float(cp.sum(E_g * ce0_l_g))
+                ce0_g += wl * ce0_l_g
+                M_g += wl * cp.einsum("egi,egj->eij", eps_g, eps_g)
+            c = float(cp.sum(E_g * ce0_g))
+
+            G_g = self.surrogate7d.contract_grad_gpu(Frac, th, U_rot, M_g)
+            G = cp.asnumpy(G_g)
+            ce0 = cp.asnumpy(ce0_g)
+            U_all = cp.asnumpy(U_all_g)
+            CH = cp.asnumpy(CH_g)
+        else:
+            CH = self.surrogate7d.predict(Frac, th, U_rot)             # global frame
+            D_all = E_simp[:, None, None] * CH
+            elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
+            self.Kff.data[:] = np.bincount(
+                self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+            )
+            fd = self.freedofs0
+            U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
+            U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
+
+            ce0 = np.zeros(nele, dtype=np.float64)
+            M = np.zeros((nele, 6, 6), dtype=np.float64)
+            c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
+            eps_first = None
+            for l in range(self.n_lc):
+                wl = float(self.load_weights[l])
+                eps = np.einsum("gsd,ed->egs", self.B_int, U_all[self.edof0, l], optimize=True)
+                if l == 0 and return_strain:
+                    eps_first = eps.mean(axis=1)
+                ce0_l = np.einsum("egi,eij,egj->e", eps, CH, eps, optimize=True)
+                c_per_lc[l] = float(np.sum(E_simp * ce0_l))
+                ce0 += wl * ce0_l
+                M += wl * np.einsum("egi,egj->eij", eps, eps, optimize=True)
+            c = float(np.sum(E_simp * ce0))
+            G = self.surrogate7d.contract_grad(Frac, th, U_rot, M)     # (nele, 7)
+
         dc_dFrac = -E_simp * G[:, 0]
         dc_dt_p = [-E_simp * G[:, 1 + k] for k in range(3)]
         dc_domega = -E_simp[:, None] * G[:, 4:7]

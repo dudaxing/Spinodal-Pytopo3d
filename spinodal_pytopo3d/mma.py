@@ -162,17 +162,18 @@ def _subsolv(
                 break
 
             # Fraction-to-the-boundary step length keeping all iterates strictly interior
+            # (use true gaps with tiny 1e-300 floor so no iterate can step past a bound)
             stmxx = max(
-                float(np.max(-1.01 * dx / xa_d)),
-                float(np.max(1.01 * dx / bx_d)),
-                float(np.max(-1.01 * dy / y_d)),
-                -1.01 * dz / z_d,
-                float(np.max(-1.01 * dlam / lam_d)),
-                float(np.max(-1.01 * dxsi / xsi_d)),
-                float(np.max(-1.01 * deta / eta_d)),
-                float(np.max(-1.01 * dmu / mu_d)),
-                -1.01 * dzet / zet_d,
-                float(np.max(-1.01 * ds / s_d)),
+                float(np.max(-1.01 * dx / np.maximum(x - alfa, 1e-300))),
+                float(np.max(1.01 * dx / np.maximum(beta - x, 1e-300))),
+                float(np.max(-1.01 * dy / np.maximum(y, 1e-300))),
+                -1.01 * dz / max(z, 1e-300),
+                float(np.max(-1.01 * dlam / np.maximum(lam, 1e-300))),
+                float(np.max(-1.01 * dxsi / np.maximum(xsi, 1e-300))),
+                float(np.max(-1.01 * deta / np.maximum(eta, 1e-300))),
+                float(np.max(-1.01 * dmu / np.maximum(mu, 1e-300))),
+                -1.01 * dzet / max(zet, 1e-300),
+                float(np.max(-1.01 * ds / np.maximum(s, 1e-300))),
                 1.0,
             )
             step = 1.0 / stmxx
@@ -191,6 +192,15 @@ def _subsolv(
                 mu = muold + step * dmu
                 zet = zetold + step * dzet
                 s = sold + step * ds
+
+                if not (
+                    np.all(x > alfa) and np.all(x < beta)
+                    and np.all(y > 0.0) and z > 0.0 and np.all(lam > 0.0)
+                    and np.all(xsi > 0.0) and np.all(eta > 0.0)
+                    and np.all(mu > 0.0) and zet > 0.0 and np.all(s > 0.0)
+                ):
+                    step *= 0.5
+                    continue
 
                 ux1 = upp - x
                 xl1 = x - low

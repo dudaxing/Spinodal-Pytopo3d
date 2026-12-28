@@ -523,10 +523,11 @@ def _angle_subiterations_cont(fea: ContinuousSpinodoidFEA, z, Frac, t1, t2, t3,
             )
             s_lim = float(opt.max_stress)
             g_s = (s_out["sigma_pn"] - s_lim) / s_lim
-            g_pos = max(g_s, 0.0)
             mu_s = 2.0
-            f_eff += lam_stress * g_s + 0.5 * mu_s * (g_pos * g_pos)
-            g_eff = g_eff + (lam_stress + mu_s * g_pos) * (s_out["ds_domega"] / s_lim)
+            t_al = max(lam_stress + mu_s * g_s, 0.0)
+            f_eff += (t_al * t_al - lam_stress * lam_stress) / (2.0 * mu_s)
+            if t_al > 0.0:
+                g_eff = g_eff + t_al * (s_out["ds_domega"] / s_lim)
         if opt.orient_reg > 0.0:
             r_val, dr_dw = nematic_orientation_regularization(
                 fea, U_rot, rho_bar, axis_weights=(0.5, 0.5, 1.0)
@@ -815,10 +816,11 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
                 if (mma.last_lam is not None and mma.last_lam.size >= 2)
                 else 0.0
             )
-            g_pos = max(g_s, 0.0)
             mu_s = 2.0
-            f_ori += lam_s * g_s + 0.5 * mu_s * (g_pos * g_pos)
-            g_ori = g_ori + (lam_s + mu_s * g_pos) * (s_out["ds_domega"] / s_lim)
+            t_al = max(lam_s + mu_s * g_s, 0.0)
+            f_ori += (t_al * t_al - lam_s * lam_s) / (2.0 * mu_s)
+            if t_al > 0.0:
+                g_ori = g_ori + t_al * (s_out["ds_domega"] / s_lim)
         if opt.orient_reg > 0.0:
             r_val, dr_dw = nematic_orientation_regularization(
                 fea, U_rot, out["rho_bar"], axis_weights=(0.5, 0.5, 1.0)

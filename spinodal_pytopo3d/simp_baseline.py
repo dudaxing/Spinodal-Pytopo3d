@@ -62,7 +62,13 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
     Kff = sp.csr_matrix((np.zeros(len(i_u)), (i_u, j_u)), shape=(nfree, nfree))
     Kff.sort_indices()
 
-    if gpu_fea is not None and getattr(gpu_fea, "_gpu", False) and gpu_fea.Kff.data.size == Kff.data.size:
+    if (
+        gpu_fea is not None
+        and getattr(gpu_fea, "_gpu", False)
+        and gpu_fea._nfree == nfree
+        and gpu_fea.Kff.data.size == Kff.data.size
+        and np.array_equal(gpu_fea.freedofs0, freedofs0)
+    ):
         pass
     elif use_gpu:
         gpu_fea = None

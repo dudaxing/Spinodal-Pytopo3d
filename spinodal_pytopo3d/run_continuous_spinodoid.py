@@ -204,8 +204,6 @@ def run(args):
         load_weights=custom_weights,
     )
     if args.surrogate7d:
-        if args.max_stress is not None:
-            raise SystemExit("--max-stress is not yet supported with the 7D surrogate (--surrogate7d)")
         from spinodal_pytopo3d.continuous_fea7d import ContinuousSpinodoidFEA7D
         from spinodal_pytopo3d.surrogate7d import DEFAULT_SURROGATE7D_PATH
         s7_path = DEFAULT_SURROGATE7D_PATH if args.surrogate7d == "default" else args.surrogate7d

@@ -189,3 +189,83 @@ def test_simp_topopt_gpu_fea_reuse_parity():
     assert abs(f_gpu - f_cpu) / max(abs(f_cpu), 1e-12) < 1e-5
     assert float(np.max(np.abs(xp_gpu - xp_cpu))) < 1e-4
 
+    # Mismatched gpu_fea (different supports/freedofs) must NOT be reused silently
+    free_alt, _ = run_cantilever.build_cantilever_supports(nx, ny, nz, ndof, "none")
+    F_alt = run_cantilever.tip_load_force(nx, ny, nz, ndof, "none")
+    xp_alt, f_alt = simp_topopt(
+        nx, ny, nz, 0.25, 3.0, H, Hs, F_alt, free_alt,
+        maxiter=3, use_pardiso=False, use_gpu=False, verbose=False, gpu_fea=fea,
+    )
+    assert np.isfinite(f_alt) and xp_alt.size == nx * ny * nz
+
+
+def test_run_continuous_7d_with_stress_and_verify(tmp_path: Path):
+    from spinodal_pytopo3d.surrogate7d import DEFAULT_SURROGATE7D_PATH
+    if not DEFAULT_SURROGATE7D_PATH.exists():
+        pytest.skip("Pretrained 7D surrogate not present")
+    nx, ny, nz = 6, 3, 4
+    args = run_continuous_spinodoid.build_argparser().parse_args([
+        "--problem", "cantilever", "--nelx", str(nx), "--nely", str(ny), "--nelz", str(nz),
+        "--volfrac", "0.25", "--maxiter", "3", "--load", "tip",
+        "--surrogate7d", "--max-stress", "1e6", "--no-baseline", "--no-pardiso",
+        "--outdir", str(tmp_path), "--tag", "_reg7d",
+    ])
+    run_continuous_spinodoid.run(args)
+    npz_path = tmp_path / "cantilever_continuous_reg7d.npz"
+    d = np.load(npz_path)
+    assert str(d["material_model"]) == "7d"
+    assert d["history_sigma_pn"].size == 3 and np.all(np.isfinite(d["history_sigma_pn"]))
+    rep = verify_npz_microstructure(str(npz_path), spc=2, m_wave=1.2, n_waves=64, tol=1e-5, use_gpu=False)
+    assert np.isfinite(rep["f_full"]) and rep["f_full"] > 0
+
+
+def test_rockafellar_wets_inactive_stress_al_and_mma_tight_bounds():
+    from spinodal_pytopo3d.continuous_fea import (
+        ContinuousOptOptions,
+        ContinuousSpinodoidFEA,
+        _angle_subiterations_cont,
+    )
+    from spinodal_pytopo3d.fast_filter import build_filter_fast
+    from spinodal_pytopo3d.mma import MMASolver
+    from spinodal_pytopo3d.optimizer import RiemannianSO3Updater
+    from spinodal_pytopo3d.spinodal_fea import SpinodalParams
+
+    # 1) Rockafellar-Wets inequality AL: when g_s < -lam_s / mu_s (strictly inactive),
+    # stress coupling must vanish identically (same SO(3) trajectory as max_stress=None).
+    nx, ny, nz = 6, 3, 4
+    nele = nx * ny * nz
+    ndof = 3 * (nx + 1) * (ny + 1) * (nz + 1)
+    F = run_cantilever.tip_load_force(nx, ny, nz, ndof, "half-y")
+    free, _ = run_cantilever.build_cantilever_supports(nx, ny, nz, ndof, "half-y")
+    H, Hs = build_filter_fast(nx, ny, nz, 1.4, mirror_y0=True)
+    fea = ContinuousSpinodoidFEA(nx, ny, nz, F, free, H, Hs, use_pardiso=False, use_gpu=False)
+
+    rng = np.random.default_rng(77)
+    z = rng.uniform(0.3, 0.8, nele)
+    Fr = rng.uniform(0.35, 0.65, nele)
+    t1 = rng.uniform(20.0, 60.0, nele)
+    t2 = rng.uniform(20.0, 60.0, nele)
+    t3 = rng.uniform(20.0, 60.0, nele)
+    U0 = np.broadcast_to(np.eye(3), (nele, 3, 3)).copy()
+    p = SpinodalParams(penal=2.0, beta=1.0, Emin=1e-4)
+    opt_none = ContinuousOptOptions(angle_subiters=2, max_stress=None)
+    opt_slack = ContinuousOptOptions(angle_subiters=2, max_stress=1e4)
+    U_none = _angle_subiterations_cont(
+        fea, z, Fr, t1, t2, t3, U0.copy(), p, RiemannianSO3Updater(move_angle=0.25), 10.0, opt_none
+    )
+    U_slack = _angle_subiterations_cont(
+        fea, z, Fr, t1, t2, t3, U0.copy(), p, RiemannianSO3Updater(move_angle=0.25), 10.0, opt_slack,
+        lam_stress=1.5,
+    )
+    assert float(np.max(np.abs(U_slack - U_none))) < 1e-13
+
+    # 2) MMA subproblem remains strictly inside tight variable bounds (1e-8 gap)
+    xmin = np.array([0.5, 0.5, 0.0])
+    xmax = np.array([0.5 + 1e-8, 0.5 + 1e-8, 1.0])
+    mma = MMASolver(xmin, xmax, m=1, move=0.2)
+    x = 0.5 * (xmin + xmax)
+    for _ in range(5):
+        x = mma.update(x, float(np.sum(x ** 2)), 2.0 * x, np.array([float(x[2] - 0.5)]), np.array([[0.0, 0.0, 1.0]]))
+        assert np.all(np.isfinite(x)) and np.all(x >= xmin - 1e-15) and np.all(x <= xmax + 1e-15)
+
+

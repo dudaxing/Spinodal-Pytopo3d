@@ -169,6 +169,8 @@ class SpinodoidSurrogate7D:
         self.b2 = w[p:p + h2]; p += h2
         self.W3 = w[p:p + h2 * 21].reshape(h2, 21); p += h2 * 21
         self.b3 = w[p:p + 21]
+        if hasattr(self, "_gpu_w"):
+            delattr(self, "_gpu_w")
 
     # ------------------------------------------------------------ forward
     def _forward(self, F: np.ndarray, T: Optional[np.ndarray] = None):
@@ -177,21 +179,23 @@ class SpinodoidSurrogate7D:
         a2 = np.tanh(a1 @ self.W2 + self.b2)
         Y = a2 @ self.W3 + self.b3
         n = F.shape[0]
-        ed = np.exp(np.clip(Y[:, _DIAG_POS], -12.0, 6.0))
+        y_diag = Y[:, _DIAG_POS]
+        ed = np.exp(np.clip(y_diag, -12.0, 6.0))
+        m_clip = ((y_diag > -12.0) & (y_diag < 6.0)).astype(np.float64)
         Yl = Y.copy()
         Yl[:, _DIAG_POS] = ed
         L = np.zeros((n, 6, 6), dtype=np.float64)
         L[:, _TRIL[0], _TRIL[1]] = Yl
         C = self.scale * (L @ L.transpose(0, 2, 1))
         if T is None:
-            return C, (a1, a2, L, ed)
+            return C, (a1, a2, L, ed, m_clip)
         nd = T.shape[1]
         dz1 = (T.reshape(n * nd, N_FEAT) @ self.W1).reshape(n, nd, self.h1)
         da1 = dz1 * (1.0 - a1 * a1)[:, None, :]
         dz2 = (da1.reshape(n * nd, self.h1) @ self.W2).reshape(n, nd, self.h2)
         da2 = dz2 * (1.0 - a2 * a2)[:, None, :]
         dY = (da2.reshape(n * nd, self.h2) @ self.W3).reshape(n, nd, 21)
-        dY[:, :, _DIAG_POS] *= ed[:, None, :]
+        dY[:, :, _DIAG_POS] *= (ed * m_clip)[:, None, :]
         dL = np.zeros((n, nd, 6, 6), dtype=np.float64)
         dL[:, :, _TRIL[0], _TRIL[1]] = dY
         X = dL @ L.transpose(0, 2, 1)[:, None, :, :]
@@ -275,14 +279,14 @@ class SpinodoidSurrogate7D:
 
         def loss_grad(wv):
             self._unpack(wv)
-            Cp, (a1, a2, L, ed) = self._forward(Fa)
+            Cp, (a1, a2, L, ed, m_clip) = self._forward(Fa)
             R = Cp - Ca
             loss = float(np.mean(w * np.sum(R * R, axis=(1, 2))))
             loss += wd * float(np.sum(self.W1 ** 2) + np.sum(self.W2 ** 2) + np.sum(self.W3 ** 2))
             G = (2.0 / N) * w[:, None, None] * R
             dLm = 2.0 * self.scale * (G @ L)
             dY = dLm[:, _TRIL[0], _TRIL[1]]
-            dY[:, _DIAG_POS] *= ed
+            dY[:, _DIAG_POS] *= ed * m_clip
             dW3 = a2.T @ dY + 2.0 * wd * self.W3
             db3 = dY.sum(0)
             dz2 = (dY @ self.W3.T) * (1.0 - a2 * a2)
@@ -310,6 +314,136 @@ class SpinodoidSurrogate7D:
         return dict(rel_mean=float(e.mean()), rel_median=float(np.median(e)),
                     rel_p90=float(np.percentile(e, 90)), rel_max=float(e.max()),
                     min_eig=float(np.min(np.linalg.eigvalsh(C_pred))))
+
+    # ------------------------------------------------------------ GPU inference
+    def _ensure_gpu_weights(self):
+        import cupy as cp
+        if not hasattr(self, "_gpu_w"):
+            self._gpu_w = (
+                cp.asarray(self.W1, dtype=cp.float64),
+                cp.asarray(self.b1, dtype=cp.float64),
+                cp.asarray(self.W2, dtype=cp.float64),
+                cp.asarray(self.b2, dtype=cp.float64),
+                cp.asarray(self.W3, dtype=cp.float64),
+                cp.asarray(self.b3, dtype=cp.float64),
+                [cp.asarray(idx, dtype=cp.int32) for idx in _PERM_IDX],
+                cp.asarray(_TRIL[0], dtype=cp.int32),
+                cp.asarray(_TRIL[1], dtype=cp.int32),
+                cp.asarray(_DIAG_POS, dtype=cp.int32),
+            )
+        return self._gpu_w
+
+    @staticmethod
+    def _features7d_gpu(rho_g, th_g, U_g, need_tangent: bool = False):
+        import cupy as cp
+        n = int(rho_g.size)
+        F = cp.empty((n, N_FEAT), dtype=cp.float64)
+        F[:, 0] = (rho_g - 0.5) / 0.2
+        F[:, 1:4] = (th_g - 45.0) / 45.0
+        for k in range(3):
+            u = U_g[:, :, k]
+            for j, (a, b) in enumerate(_QPAIRS):
+                F[:, 4 + 6 * k + j] = (u[:, a] * u[:, b] - _QSHIFT[j]) * _QSCALE[j]
+        if not need_tangent:
+            return F, None
+        T = cp.zeros((n, N_DIR, N_FEAT), dtype=cp.float64)
+        T[:, 0, 0] = 1.0 / 0.2
+        for k in range(3):
+            T[:, 1 + k, 1 + k] = 1.0 / 45.0
+        for k in range(3):
+            u = U_g[:, :, k]
+            du_axes = (
+                cp.stack([cp.zeros(n, dtype=cp.float64), -u[:, 2], u[:, 1]], axis=1),
+                cp.stack([u[:, 2], cp.zeros(n, dtype=cp.float64), -u[:, 0]], axis=1),
+                cp.stack([-u[:, 1], u[:, 0], cp.zeros(n, dtype=cp.float64)], axis=1),
+            )
+            for c, du in enumerate(du_axes):
+                for j, (a, b) in enumerate(_QPAIRS):
+                    T[:, 4 + c, 4 + 6 * k + j] = (du[:, a] * u[:, b] + u[:, a] * du[:, b]) * _QSCALE[j]
+        return F, T
+
+    def _forward_gpu(self, F_g, T_g=None):
+        import cupy as cp
+        W1, b1, W2, b2, W3, b3, _, tr0, tr1, dpos = self._ensure_gpu_weights()
+        a1 = cp.tanh(F_g @ W1 + b1)
+        a2 = cp.tanh(a1 @ W2 + b2)
+        Y = a2 @ W3 + b3
+        n = int(F_g.shape[0])
+        y_diag = Y[:, dpos]
+        ed = cp.exp(cp.clip(y_diag, -12.0, 6.0))
+        m_clip = ((y_diag > -12.0) & (y_diag < 6.0)).astype(cp.float64)
+        Yl = Y.copy()
+        Yl[:, dpos] = ed
+        L = cp.zeros((n, 6, 6), dtype=cp.float64)
+        L[:, tr0, tr1] = Yl
+        C = self.scale * (L @ L.transpose(0, 2, 1))
+        if T_g is None:
+            return C, None
+        nd = int(T_g.shape[1])
+        dz1 = (T_g.reshape(n * nd, N_FEAT) @ W1).reshape(n, nd, self.h1)
+        da1 = dz1 * (1.0 - a1 * a1)[:, None, :]
+        dz2 = (da1.reshape(n * nd, self.h1) @ W2).reshape(n, nd, self.h2)
+        da2 = dz2 * (1.0 - a2 * a2)[:, None, :]
+        dY = (da2.reshape(n * nd, self.h2) @ W3).reshape(n, nd, 21)
+        dY[:, :, dpos] *= (ed * m_clip)[:, None, :]
+        dL = cp.zeros((n, nd, 6, 6), dtype=cp.float64)
+        dL[:, :, tr0, tr1] = dY
+        X = dL @ L.transpose(0, 2, 1)[:, None, :, :]
+        dC = self.scale * (X + X.transpose(0, 1, 3, 2))
+        return C, dC
+
+    def predict_gpu(self, rho, thetas, U, return_grad: bool = False, chunk_size: int = 8192):
+        """GPU-resident (CuPy FP64) exact octahedral-invariant 7D surrogate
+        inference (and optional 7D Jacobian); matches CPU `predict()` to <1e-13."""
+        import cupy as cp
+        _, _, _, _, _, _, perm_g, _, _, _ = self._ensure_gpu_weights()
+        rho_g = cp.asarray(rho, dtype=cp.float64).ravel()
+        th_g = cp.asarray(thetas, dtype=cp.float64).reshape(-1, 3)
+        U_g = cp.asarray(U, dtype=cp.float64).reshape(-1, 3, 3)
+        n = int(rho_g.size)
+        C_out = cp.empty((n, 6, 6), dtype=cp.float64)
+        dC_out = cp.empty((n, N_DIR, 6, 6), dtype=cp.float64) if return_grad else None
+        for s0 in range(0, n, chunk_size):
+            s1 = min(s0 + chunk_size, n)
+            F_g, T_g = self._features7d_gpu(
+                rho_g[s0:s1], th_g[s0:s1], U_g[s0:s1], need_tangent=return_grad
+            )
+            Cs = cp.zeros((s1 - s0, 6, 6), dtype=cp.float64)
+            dCs = cp.zeros((s1 - s0, N_DIR, 6, 6), dtype=cp.float64) if return_grad else None
+            for idx_g in perm_g:
+                if return_grad:
+                    Cp, dCp = self._forward_gpu(F_g[:, idx_g], T_g[:, :, idx_g])
+                    dCs += dCp
+                else:
+                    Cp, _ = self._forward_gpu(F_g[:, idx_g])
+                Cs += Cp
+            C_out[s0:s1] = Cs * (1.0 / 6.0)
+            if return_grad:
+                dC_out[s0:s1] = dCs * (1.0 / 6.0)
+        return (C_out, dC_out) if return_grad else C_out
+
+    def contract_grad_gpu(self, rho, thetas, U, M_g, chunk_size: int = 8192):
+        """GPU-resident memory-lean `<dC/dx_d, M_e>` -> CuPy `(n, 7)`."""
+        import cupy as cp
+        _, _, _, _, _, _, perm_g, _, _, _ = self._ensure_gpu_weights()
+        rho_g = cp.asarray(rho, dtype=cp.float64).ravel()
+        th_g = cp.asarray(thetas, dtype=cp.float64).reshape(-1, 3)
+        U_g = cp.asarray(U, dtype=cp.float64).reshape(-1, 3, 3)
+        M_dev = cp.asarray(M_g, dtype=cp.float64).reshape(-1, 6, 6)
+        n = int(rho_g.size)
+        G_out = cp.empty((n, N_DIR), dtype=cp.float64)
+        for s0 in range(0, n, chunk_size):
+            s1 = min(s0 + chunk_size, n)
+            F_g, T_g = self._features7d_gpu(
+                rho_g[s0:s1], th_g[s0:s1], U_g[s0:s1], need_tangent=True
+            )
+            Gs = cp.zeros((s1 - s0, N_DIR), dtype=cp.float64)
+            Ms = M_dev[s0:s1]
+            for idx_g in perm_g:
+                _, dCp = self._forward_gpu(F_g[:, idx_g], T_g[:, :, idx_g])
+                Gs += cp.einsum("ndij,nij->nd", dCp, Ms)
+            G_out[s0:s1] = Gs * (1.0 / 6.0)
+        return G_out
 
     # ------------------------------------------------------------ io
     def save(self, path: str | Path):

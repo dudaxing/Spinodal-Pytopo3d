@@ -704,19 +704,22 @@ def compute_pnorm_stress_and_grad(
     filter_theta: bool = True,
 ) -> Dict:
     """Compute smooth P-norm relaxed macroscopic Von Mises stress `sigma_pn`
-    and its **exact adjoint** sensitivities w.r.t. `(z, Frac, t1, t2, t3)`
+    and its **exact adjoint** sensitivities w.r.t. `(z, Frac, t1, t2, t3, omega)`
     for multi-constraint `MMASolver(m=2)` stress-constrained topology optimization.
 
-    Uses the already-assembled stiffness `fea.Kff` (or GPU `fea._Kff_g`) from
+    Supports both the 4D surrogate + analytic Bond rotation (`ContinuousSpinodoidFEA`)
+    and the 7D rotated-RVE surrogate (`ContinuousSpinodoidFEA7D`). Uses the
+    already-assembled stiffness `fea.Kff` (or GPU `fea._gKff`) from
     `fea.analyze_continuous(...)` and solves one adjoint system per loadcase.
     """
     nele = fea.nele
     n_lc = fea.n_lc
+    is_7d = getattr(fea, "material_model", "4d") == "7d"
     U_all = ana_out["U"]
     if U_all.ndim == 1:
         U_all = U_all[:, None]
 
-    # Recover exact macro/material sensitivities (CPU arrays)
+    # Recover exact macro/material sensitivities
     rho_tilde = fea.filter_z_fwd(z)
     E_simp, dE_drt, rho_bar, d_rho_bar = macro_interpolation(
         rho_tilde, params.penal, params.beta, params.eta, params.Emin
@@ -724,11 +727,17 @@ def compute_pnorm_stress_and_grad(
     t1_p = ana_out["theta1_phys"]
     t2_p = ana_out["theta2_phys"]
     t3_p = ana_out["theta3_phys"]
-    CH, dCH_drho, dCH_dt1, dCH_dt2, dCH_dt3 = fea.surrogate.predict(
-        Frac, t1_p, t2_p, t3_p, return_grad=True
-    )
-    N, dN0, dN1, dN2 = sm.rotation_voigt_from_U(U_rot)
-    D_rot = np.einsum("eki,ekl,elj->eij", N, CH, N, optimize=True)
+    if is_7d:
+        th_p = np.column_stack([t1_p, t2_p, t3_p])
+        D_rot = np.asarray(ana_out["CH"], dtype=np.float64)
+        CH = dCH_drho = dCH_dt1 = dCH_dt2 = dCH_dt3 = None
+        N = dN0 = dN1 = dN2 = None
+    else:
+        CH, dCH_drho, dCH_dt1, dCH_dt2, dCH_dt3 = fea.surrogate.predict(
+            Frac, t1_p, t2_p, t3_p, return_grad=True
+        )
+        N, dN0, dN1, dN2 = sm.rotation_voigt_from_U(U_rot)
+        D_rot = np.einsum("eki,ekl,elj->eij", N, CH, N, optimize=True)
 
     # Center B-matrix of H8 element: exact average of the 8 unscaled Gauss points
     h_el = float(getattr(fea, "h", 1.0))
@@ -768,30 +777,37 @@ def compute_pnorm_stress_and_grad(
     # Build adjoint RHS R_all:(ndof, n_lc) and explicit sensitivity terms
     R_all = np.zeros((fea.ndof, n_lc), dtype=np.float64)
     exp_drb = np.zeros(nele, dtype=np.float64)
-    exp_drho = np.zeros(nele, dtype=np.float64)
-    exp_dt1 = np.zeros(nele, dtype=np.float64)
-    exp_dt2 = np.zeros(nele, dtype=np.float64)
-    exp_dt3 = np.zeros(nele, dtype=np.float64)
-    exp_domega = np.zeros((nele, 3), dtype=np.float64)
+    if is_7d:
+        M_s = np.zeros((nele, 6, 6), dtype=np.float64)
+    else:
+        exp_drho = np.zeros(nele, dtype=np.float64)
+        exp_dt1 = np.zeros(nele, dtype=np.float64)
+        exp_dt2 = np.zeros(nele, dtype=np.float64)
+        exp_dt3 = np.zeros(nele, dtype=np.float64)
+        exp_domega = np.zeros((nele, 3), dtype=np.float64)
 
     flat_edof = fea.edof0.ravel()
     for l in range(n_lc):
         a_l = (gamma[l] / s_vm_all[l])[:, None] * (sig_hat_all[l] @ _V_VM)  # (nele, 6)
         exp_drb += np.sum(a_l * sig_raw_all[l], axis=1) * deta_drb
 
-        a_loc = np.einsum("eik,ek->ei", N, a_l)                       # (nele, 6)
-        e_loc = np.einsum("eik,ek->ei", N, eps0_all[l])               # (nele, 6)
-        exp_drho += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_drho, e_loc)
-        exp_dt1 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt1, e_loc)
-        exp_dt2 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt2, e_loc)
-        exp_dt3 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt3, e_loc)
-        for ax_i, dN in enumerate((dN0, dN1, dN2)):
-            dNa = np.einsum("eik,ek->ei", dN, a_l)
-            dNe0 = np.einsum("eik,ek->ei", dN, eps0_all[l])
-            exp_domega[:, ax_i] += eta * (
-                np.einsum("ei,eij,ej->e", dNa, CH, e_loc)
-                + np.einsum("ei,eij,ej->e", a_loc, CH, dNe0)
-            )
+        if is_7d:
+            ae = np.einsum("ei,ej->eij", a_l, eps0_all[l])
+            M_s += (0.5 * eta)[:, None, None] * (ae + ae.transpose(0, 2, 1))
+        else:
+            a_loc = np.einsum("eik,ek->ei", N, a_l)                   # (nele, 6)
+            e_loc = np.einsum("eik,ek->ei", N, eps0_all[l])           # (nele, 6)
+            exp_drho += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_drho, e_loc)
+            exp_dt1 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt1, e_loc)
+            exp_dt2 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt2, e_loc)
+            exp_dt3 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt3, e_loc)
+            for ax_i, dN in enumerate((dN0, dN1, dN2)):
+                dNa = np.einsum("eik,ek->ei", dN, a_l)
+                dNe0 = np.einsum("eik,ek->ei", dN, eps0_all[l])
+                exp_domega[:, ax_i] += eta * (
+                    np.einsum("ei,eij,ej->e", dNa, CH, e_loc)
+                    + np.einsum("ei,eij,ej->e", a_loc, CH, dNe0)
+                )
 
         # Element adjoint load: eta_e * B0^T @ D_rot_e @ a_l
         Da = np.einsum("eij,ej->ei", D_rot, a_l) * eta[:, None]       # (nele, 6)
@@ -823,38 +839,58 @@ def compute_pnorm_stress_and_grad(
 
     # Adjoint contribution: -Lam^T (dK/dx) U
     adj_dE = np.zeros(nele, dtype=np.float64)
-    adj_drho = np.zeros(nele, dtype=np.float64)
-    adj_dt1 = np.zeros(nele, dtype=np.float64)
-    adj_dt2 = np.zeros(nele, dtype=np.float64)
-    adj_dt3 = np.zeros(nele, dtype=np.float64)
-    adj_domega = np.zeros((nele, 3), dtype=np.float64)
+    if is_7d:
+        for l in range(n_lc):
+            Ue = U_all[fea.edof0, l]
+            Le = Lam_all[fea.edof0, l]
+            eu = np.einsum("gsd,ed->egs", fea.B_int, Ue, optimize=True)
+            el = np.einsum("gsd,ed->egs", fea.B_int, Le, optimize=True)
+            adj_dE -= np.einsum("egi,eij,egj->e", el, D_rot, eu, optimize=True)
+            lu = np.einsum("egi,egj->eij", el, eu, optimize=True)
+            M_s -= (0.5 * E_simp)[:, None, None] * (lu + lu.transpose(0, 2, 1))
+        if fea._gpu and getattr(fea, "_gpu_full", False):
+            G_s = fea._cp.asnumpy(fea.surrogate7d.contract_grad_gpu(Frac, th_p, U_rot, M_s))
+        else:
+            G_s = fea.surrogate7d.contract_grad(Frac, th_p, U_rot, M_s)
+        ds_dFrac = G_s[:, 0]
+        ds_dt1_p = G_s[:, 1]
+        ds_dt2_p = G_s[:, 2]
+        ds_dt3_p = G_s[:, 3]
+        ds_domega = G_s[:, 4:7]
+    else:
+        adj_drho = np.zeros(nele, dtype=np.float64)
+        adj_dt1 = np.zeros(nele, dtype=np.float64)
+        adj_dt2 = np.zeros(nele, dtype=np.float64)
+        adj_dt3 = np.zeros(nele, dtype=np.float64)
+        adj_domega = np.zeros((nele, 3), dtype=np.float64)
 
-    for l in range(n_lc):
-        Ue = U_all[fea.edof0, l]
-        Le = Lam_all[fea.edof0, l]
-        eu = np.einsum("gsd,ed->egs", fea.B_int, Ue, optimize=True)
-        el = np.einsum("gsd,ed->egs", fea.B_int, Le, optimize=True)
-        Nu = np.einsum("eik,egk->egi", N, eu, optimize=True)
-        Nl = np.einsum("eik,egk->egi", N, el, optimize=True)
-        adj_dE -= np.einsum("egi,eij,egj->e", Nl, CH, Nu, optimize=True)
-        adj_drho -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_drho, Nu, optimize=True)
-        adj_dt1 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt1, Nu, optimize=True)
-        adj_dt2 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt2, Nu, optimize=True)
-        adj_dt3 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt3, Nu, optimize=True)
-        for ax_i, dN in enumerate((dN0, dN1, dN2)):
-            dNl = np.einsum("eik,egk->egi", dN, el, optimize=True)
-            dNu = np.einsum("eik,egk->egi", dN, eu, optimize=True)
-            adj_domega[:, ax_i] -= E_simp * (
-                np.einsum("egi,eij,egj->e", dNl, CH, Nu, optimize=True)
-                + np.einsum("egi,eij,egj->e", Nl, CH, dNu, optimize=True)
-            )
+        for l in range(n_lc):
+            Ue = U_all[fea.edof0, l]
+            Le = Lam_all[fea.edof0, l]
+            eu = np.einsum("gsd,ed->egs", fea.B_int, Ue, optimize=True)
+            el = np.einsum("gsd,ed->egs", fea.B_int, Le, optimize=True)
+            Nu = np.einsum("eik,egk->egi", N, eu, optimize=True)
+            Nl = np.einsum("eik,egk->egi", N, el, optimize=True)
+            adj_dE -= np.einsum("egi,eij,egj->e", Nl, CH, Nu, optimize=True)
+            adj_drho -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_drho, Nu, optimize=True)
+            adj_dt1 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt1, Nu, optimize=True)
+            adj_dt2 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt2, Nu, optimize=True)
+            adj_dt3 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt3, Nu, optimize=True)
+            for ax_i, dN in enumerate((dN0, dN1, dN2)):
+                dNl = np.einsum("eik,egk->egi", dN, el, optimize=True)
+                dNu = np.einsum("eik,egk->egi", dN, eu, optimize=True)
+                adj_domega[:, ax_i] -= E_simp * (
+                    np.einsum("egi,eij,egj->e", dNl, CH, Nu, optimize=True)
+                    + np.einsum("egi,eij,egj->e", Nl, CH, dNu, optimize=True)
+                )
+
+        ds_dFrac = exp_drho + adj_drho
+        ds_dt1_p = exp_dt1 + adj_dt1
+        ds_dt2_p = exp_dt2 + adj_dt2
+        ds_dt3_p = exp_dt3 + adj_dt3
+        ds_domega = exp_domega + adj_domega
 
     ds_dz = fea.filter_z_T(exp_drb * d_rho_bar + adj_dE * dE_drt)
-    ds_dFrac = exp_drho + adj_drho
-    ds_dt1_p = exp_dt1 + adj_dt1
-    ds_dt2_p = exp_dt2 + adj_dt2
-    ds_dt3_p = exp_dt3 + adj_dt3
-    ds_domega = exp_domega + adj_domega
     if filter_theta:
         ds_dt1 = fea.filter_T(ds_dt1_p)
         ds_dt2 = fea.filter_T(ds_dt2_p)
