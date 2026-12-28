@@ -1,214 +1,161 @@
 # Spinodal-Pytopo3d
 
-CPU/GPU-capable Python framework for **multiscale spinodal & continuous-angle
-spinodoid metamaterial topology optimization**, built on the
-[PyTopo3D](PyTopo3D-main) finite-element backbone.
+基于 [PyTopo3D](PyTopo3D-main) 有限元骨架构建、支持 CPU/GPU 加速的 **多尺度旋节线（Spinodal）与连续角旋节线类（Spinodoid）超材料拓扑优化** Python 框架。
 
-This repository supports two complementary, fully verified workflows:
+本仓库提供两套互补且经过严格数值验证的完整工作流：
 
-1. **Continuous-Angle Data-Driven Spinodoid Pipeline** (inspired by Kumar et
-   al., *Nat. Commun.* 2020, and Zheng, Kumar & Kochmann, *CMAME* 2021):
-   - Parametric 3D Gaussian Random Field (GRF) unit-cell generator
-     `(rho, theta1, theta2, theta3, alpha, beta, gamma)` unifying isotropic,
-     cubic, columnar, lamellar, and continuous hybrid morphologies;
-   - Verified 3D periodic-boundary-condition (PBC) asymptotic homogenization
-     solver (`PyPardiso` direct + `scipy.fft.rfftn`-preconditioned matrix-free
-     PCG);
-   - Precomputed `N=32^3` multi-realization `S3`-augmented database and
-     strictly positive-definite (SPD), `S3`-equivariant neural surrogate with
-     exact 4D analytic Jacobian;
-   - Single- & multi-loadcase continuous-`(z, rho, theta1, theta2, theta3, U)`
-     3D multiscale topology optimization via **Svanberg MMA + gimbal-lock-free
-     SO(3)**, seamless `C^1` variance-normalized continuous-`theta` GRF
-     microstructure embedding, binary STL export, and 1-bit DLP/SLA print
-     slices.
-2. **Adv. Mater. 2022 Fig. 5 Cantilever & 3D MBB Benchmarks** reproducing and
-   upgrading Senhora, Sanders & Paulino, *Optimally-Tailored Spinodal
-   Architected Materials for Multiscale Design and Manufacturing*, **Adv.
-   Mater. 2022** (Fig. 5) up to the paper's full **324,000-element / 1.01M-DOF**
-   half-domain resolution—recomputed end-to-end with **Svanberg MMA +
-   gimbal-lock-free `SO(3)` + exact mirror filtering + FP64 sync-amortized GPU
-   PCG** and benchmarked head-to-head against the **Continuous-Angle Spinodoid**
-   pipeline at every resolution tier (`72`, `108`, `180`).
+1. **连续角数据驱动旋节线超材料（Spinodoid）全流程**（受 Kumar 等 *Nat. Commun.* 2020 与 Zheng, Kumar & Kochmann *CMAME* 2021 启发）：
+   - 参数化三维高斯随机场（GRF）单胞生成器 `(rho, theta1, theta2, theta3, alpha, beta, gamma)`，将各向同性（Isotropic）、立方（Cubic）、柱状（Columnar）、层状（Lamellar）以及任意连续过渡构型统一至同一个光滑参数空间；
+   - 经严格验证的三维周期边界条件（PBC）渐近均匀化求解器（支持 `PyPardiso` 稀疏直接求解与基于 `scipy.fft.rfftn` 预处理的无矩阵 PCG 求解）；
+   - 预计算的 `N=32^3` 多样本 `S3` 置换增强数据库，以及**严格对称正定（SPD）且精确满足 `S3` 等变性**的神经网络代理模型（含精确 4D 解析雅可比矩阵）；
+   - 支持单工况与多工况的连续变量 `(z, rho, theta1, theta2, theta3, U)` 三维多尺度拓扑优化（**Svanberg MMA + 无万向锁黎曼 `SO(3)`**）、`C^1` 方差归一化无缝连续角 GRF 微结构嵌入、水密二进制 STL 导出与 1-bit DLP/SLA 增材制造打印切片生成。
+2. **`Adv. Mater. 2022` Fig. 5 悬臂梁与三维 MBB 梁基准算例**：复现并全面升级 Senhora, Sanders & Paulino (*Optimally-Tailored Spinodal Architected Materials for Multiscale Design and Manufacturing*, **Adv. Mater. 2022**, Fig. 5)，覆盖至论文最高 **324,000 单元 / 101 万自由度**半域分辨率——已使用当前版本的 **Svanberg MMA + 无万向锁 `SO(3)` + 精确镜像滤波 + FP64 同步摊销 GPU PCG** 端到端重算，并在 `72`、`108`、`180` 三个分辨率梯度上与**连续角 Spinodoid** 优化进行了同口径直接对比。
 
 ```mermaid
 flowchart LR
-    A["Parametric GRF RVE\n(rho, theta1..3, alpha, beta, gamma)"] --> B["3D PBC Homogenization\nDirect PyPardiso / rfftn-PCG"]
-    B --> C["N=32^3 S3-Augmented DB\n715 train + 24 unseen test"]
-    C --> D["SPD S3-Equivariant MLP\nC^H + Exact 4D Jacobian"]
-    D --> E["Multiscale TopOpt\nSvanberg MMA + SO(3)"]
-    E --> F["Seamless C1 GRF Mesh\nWatertight STL + 1-Bit Slices"]
+    A["参数化 GRF 单胞\n(rho, theta1..3, alpha, beta, gamma)"] --> B["3D PBC 渐近均匀化\nPyPardiso 直接法 / rfftn-PCG"]
+    B --> C["N=32^3 S3 增强数据库\n715 训练集 + 24 独立测试集"]
+    C --> D["严格 SPD S3 等变 MLP\nC^H + 精确 4D 解析雅可比"]
+    D --> E["多尺度拓扑优化\nSvanberg MMA + SO(3)"]
+    E --> F["C1 无缝连续 GRF 网格\n水密 STL + 1-Bit 打印切片"]
 ```
 
-## Table of Contents
+## 目录
 
-- [Continuous-Angle Data-Driven Spinodoid Pipeline](#continuous-angle-data-driven-spinodoid-pipeline)
-  - [1. Parametric Unit Cell Generator & 3D Isosurface Gallery](#1-parametric-unit-cell-generator--3d-isosurface-gallery)
-  - [2. Verified 3D PBC Homogenization Solver](#2-verified-3d-pbc-homogenization-solver)
-  - [3. N=32^3 Database & Strictly-SPD S3-Equivariant Surrogate](#3-n323-database--strictly-spd-s3-equivariant-surrogate)
-  - [4. Continuous Multiscale 3D Benchmarks (Cantilever, 96x16x16 MBB, Multi-Load Bending+Torsion)](#4-continuous-multiscale-3d-benchmarks)
-- [Optimizer, Physics & Post-Processing Upgrades (MMA + SO(3) + 3D MBB)](#optimizer-physics--post-processing-upgrades)
-- [Adv. Mater. 2022 Fig. 5 Reproduction (MMA + SO(3) & Continuous-Angle Recompute)](#adv-mater-2022-fig-5-reproduction)
-  - [Cross-Resolution Summary & Physical Analysis](#cross-resolution-summary--physical-analysis)
-  - [Half-Domain Symmetry Verification (72x24x24 vs 72x12x24)](#half-domain-symmetry-verification-72x24x24-vs-72x12x24)
-  - [Resolution Sprint (108x18x36 Half-Domain, 70k Elements)](#resolution-sprint-108x18x36-half-domain-70k-elements)
-  - [Paper-Resolution Run (180x30x60 Half-Domain, 324,000 Elements)](#paper-resolution-run-180x30x60-half-domain-324000-elements)
-  - [Connectivity & Cleanliness (6-Connectivity Floater Audit)](#connectivity--cleanliness-6-connectivity-floater-audit)
-  - [Verification History & Legacy AL Archive (v3-v7)](#verification-history--legacy-al-archive-v3-v7)
-- [Setup & GPU Acceleration](#setup)
-- [Run Commands](#run)
-- [Post-Processing](#post-processing)
-- [Modules & Precomputed Material Assets](#modules)
-- [Self-Tests (All 13 Gates)](#self-tests)
+- [连续角数据驱动旋节线超材料全流程](#连续角数据驱动旋节线超材料全流程)
+  - [1. 参数化单胞生成与三维等值面展示](#1-参数化单胞生成与三维等值面展示)
+  - [2. 经严格验证的 3D PBC 渐近均匀化求解器](#2-经严格验证的-3d-pbc-渐近均匀化求解器)
+  - [3. N=32^3 数据库与严格 SPD 的 S3 等变代理模型](#3-n323-数据库与严格-spd-的-s3-等变代理模型)
+  - [4. 连续角三维多尺度基准算例](#4-连续角三维多尺度基准算例)
+- [优化器、物理修正与后处理升级](#优化器物理修正与后处理升级)
+- [Adv. Mater. 2022 Fig. 5 算例重算与对比](#adv-mater-2022-fig-5-算例重算与对比)
+  - [跨分辨率结果总览与物理解析](#跨分辨率结果总览与物理解析)
+  - [半域对称性验证（72x24x24 vs 72x12x24）](#半域对称性验证72x24x24-vs-72x12x24)
+  - [中尺度加密冲刺（108x18x36 半域，7 万单元）](#中尺度加密冲刺108x18x36-半域7-万单元)
+  - [论文级分辨率算例（180x30x60 半域，324,000 单元）](#论文级分辨率算例180x30x60-半域324000-单元)
+  - [连通性与碎渣审计（6-连通分析）](#连通性与碎渣审计6-连通分析)
+  - [历史物理纠错日志与旧版 AL 归档（v3-v7）](#历史物理纠错日志与旧版-al-归档v3-v7)
+- [环境配置与 GPU 加速](#环境配置与-gpu-加速)
+- [运行命令示例](#运行命令示例)
+- [后处理与制造导出](#后处理与制造导出)
+- [代码模块与预计算材料资产](#代码模块与预计算材料资产)
+- [自测门禁（全部 13 项）](#自测门禁全部-13-项)
 
 ---
 
-## Continuous-Angle Data-Driven Spinodoid Pipeline
+## 连续角数据驱动旋节线超材料全流程
 
-Instead of restricting each macro element to a fixed discrete class, the wave
-vectors of the underlying Gaussian Random Field are drawn from cones of
-continuous half-angles `(theta1, theta2, theta3) in [0, 90]^3 deg` around
-`+-e1, +-e2, +-e3` (with `theta1 + theta2 + theta3 >= 30 deg` and 15%
-isotropic connectivity leakage). All four classic spinodoid classes become
-special points in one smooth 4D design space:
+与将宏观单元限定在固定离散微结构类别的方法不同，底层高斯随机场（GRF）的波矢从围绕 `+-e1, +-e2, +-e3` 轴、半顶角连续可变的圆锥 `(theta1, theta2, theta3) in [0, 90]^3 deg` 中采样（满足约束 `theta1 + theta2 + theta3 >= 30 deg`，并包含 15% 的各向同性连通泄漏项）。四种经典旋节线单胞均自然退化为该 4D 连续设计空间中的特例：
 
-| Class | `(theta1, theta2, theta3)` | Mechanical Character |
+| 构型类别 | 波矢锥角 `(theta1, theta2, theta3)` | 力学刚度特征 |
 | --- | --- | --- |
-| **Isotropic** | `(90, 90, 90)` | Uniform stiffness (`E1 = E2 = E3`), high shear resistance |
-| **Cubic** | `(30, 30, 30)` | Tri-axial orthogonal stiffness (`E1 = E2 = E3`) |
-| **Columnar** | `(30, 30, 0)` | Uniaxial super-stiff rods (`E3 >> E1 = E2`) |
-| **Lamellar** | `(0, 30, 0)` | Biaxial stiff plates (`E1 = E3 >> E2`) |
-| **Continuous Hybrids** | arbitrary `sum(theta_k) >= 30 deg` | Seamlessly tunable orthotropic `C^H` |
+| **各向同性（Isotropic）** | `(90, 90, 90)` | 三向均匀刚度（`E1 = E2 = E3`），抗剪性能均衡 |
+| **立方（Cubic）** | `(30, 30, 30)` | 三轴正交主刚度（`E1 = E2 = E3`） |
+| **柱状（Columnar）** | `(30, 30, 0)` | 单轴超强杆状刚度（`E3 >> E1 = E2`） |
+| **层状（Lamellar）** | `(0, 30, 0)` | 双轴板状高刚度（`E1 = E3 >> E2`） |
+| **连续混合态（Hybrids）** | 任意满足 `sum(theta_k) >= 30 deg` | 正交各向异性等效弹性张量 `C^H` 连续平滑可调 |
 
-Per macro element `e`, the constitutive tensor is:
+每个宏观有限元单元 `e` 的有效本构刚度矩阵表示为：
 
 ```text
 D_e = E_SIMP(z_bar_e) * N(U_e)^T * C^H_surrogate(Frac_e, theta1_e, theta2_e, theta3_e) * N(U_e)
 ```
 
-### 1. Parametric Unit Cell Generator & 3D Isosurface Gallery
+### 1. 参数化单胞生成与三维等值面展示
 
-[`spinodoid_rve.py`](spinodal_pytopo3d/spinodoid_rve.py) generates both
-strictly triply-periodic unit cells (3D IFFT on integer reciprocal-lattice
-shells, `periodic=True`) and arbitrarily rotated cells (`(alpha, beta, gamma)`,
-`periodic=False`), renders 3D PyVista isosurfaces, exports STL/PLY, and
-optionally computes live homogenized engineering moduli:
+[`spinodoid_rve.py`](spinodal_pytopo3d/spinodoid_rve.py) 支持生成严格三向周期单胞（基于整数倒易格点球壳的三维 IFFT，`periodic=True`）及任意欧拉角旋转单胞（`(alpha, beta, gamma)`，`periodic=False`），提供 PyVista 三维等值面渲染、STL/PLY 导出以及实时等效工程模量计算：
 
-![3D Spinodoid Unit Cell Gallery](docs/images/rve_gallery.png)
+![三维旋节线单胞展示图集](docs/images/rve_gallery.png)
 
 ```powershell
 py -3.13 -m spinodal_pytopo3d.spinodoid_rve `
     --rho 0.45 --thetas 45 18 0 --angles 15 25 10 --homogenize --out cell.png
 ```
 
-### 2. Verified 3D PBC Homogenization Solver
+### 2. 经严格验证的 3D PBC 渐近均匀化求解器
 
-[`homogenization.py`](spinodal_pytopo3d/homogenization.py) solves the 6
-periodic unit-strain cell problems on cubic `N^3` trilinear H8 voxel grids in
-the repository's engineering-shear Voigt order `[xx, yy, zz, yz, xz, xy]`,
-offering two exact, mathematically equivalent solvers:
+[`homogenization.py`](spinodal_pytopo3d/homogenization.py) 在立方体 `N^3` 三线性 H8 体素网格上求解 6 个周期单位应变单胞问题，采用与本仓库一致的工程剪应变 Voigt 序 `[xx, yy, zz, yz, xz, xy]`，提供两种数学上完全等价的高精度求解后端：
 
-- `solver="direct"`: sparse direct solve (`PyPardiso` / SciPy) with one pinned corner node;
-- `solver="fft_pcg"` (default): matrix-free simultaneous 6-RHS PCG
-  preconditioned by the exact discrete periodic homogeneous inverse `K_0^{-1}`
-  via 3D real FFT (`scipy.fft.rfftn/irfftn`), per-column zero-copy BLAS
-  `DGEMM`, and active-column deflation.
+- `solver="direct"`：单角点固定刚体位移的稀疏直接求解器（`PyPardiso` / SciPy）；
+- `solver="fft_pcg"`（默认）：无矩阵 6-右端项同步预条件共轭梯度法，利用三维实数 FFT（`scipy.fft.rfftn/irfftn`）构造精确离散周期均匀化逆算子 `K_0^{-1}` 作为预条件子，并结合逐列零拷贝 BLAS `DGEMM` 与已收敛右端项消去（Active-Column Deflation）加速。
 
-Independently gated by [`_homo_check.py`](spinodal_pytopo3d/_homo_check.py):
+由 [`_homo_check.py`](spinodal_pytopo3d/_homo_check.py) 执行五道独立物理与数值门禁验证：
 
-| Gate | Verification Check | Measured Accuracy | Status |
+| 验证门禁 | 校验内容 | 实测精度 | 状态 |
 | --- | --- | --- | --- |
-| **Gate 1** | Uniform solid analytic tensor & `fft_pcg` vs `direct` on `16^3` RVE | `1.17e-15`; solver diff **`2.97e-14`** | PASS |
-| **Gate 2** | Exact closed-form 1D periodic laminate (all 9 orthotropic constants) | `direct`: `1.69e-15`; `fft_pcg`: **`1.08e-15`** | PASS |
-| **Gate 3** | Positive-definiteness, Voigt-Reuss & Hashin-Shtrikman bounds (`N=24`) | `min_eig = 0.0783 > 0`, `K_eff <= K_HS_up` | PASS |
-| **Gate 4** | 90-degree voxel rotation permutation invariance (`C11<->C33`, `C44<->C66`) | **`5.55e-17`** / `9.02e-17` | PASS |
-| **Gate 5** | Cross-check of all 4 classic classes at `rho=0.5` vs `coefficients_3d.mat` | Matches all 4 directional modulus signatures | PASS |
+| **Gate 1** | 均匀实体解析刚度矩阵验证，以及 `16^3` RVE 上 `fft_pcg` 与 `direct` 对照 | `1.17e-15`；两求解器差异 **`2.97e-14`** | PASS |
+| **Gate 2** | 精确解析解 1D 周期层合板校验（全部 9 个正交各向异性常数） | `direct`: `1.69e-15`；`fft_pcg`: **`1.08e-15`** | PASS |
+| **Gate 3** | 正定性、Voigt-Reuss 上下界及 Hashin-Shtrikman 理论界限校验（`N=24`） | `min_eig = 0.0783 > 0`, `K_eff <= K_HS_up` | PASS |
+| **Gate 4** | 体素 90 度旋转坐标轴置换不变性校验（`C11<->C33`, `C44<->C66`） | **`5.55e-17`** / `9.02e-17` | PASS |
+| **Gate 5** | `rho=0.5` 下四种经典构型与原文献 `coefficients_3d.mat` 交叉核验 | 4 种构型方向模量特征完全吻合 | PASS |
 
-### 3. `N=32^3` Database & Strictly-SPD `S3`-Equivariant Surrogate
+### 3. N=32^3 数据库与严格 SPD 的 S3 等变代理模型
 
-[`surrogate.py`](spinodal_pytopo3d/surrogate.py) builds checkpointed parallel
-3D PBC datasets on the ordered simplex `0 <= theta1 <= theta2 <= theta3 <= 90`
-with exact 6x `S3` axis-permutation augmentation and density-adaptive
-multi-realization averaging (`4` realizations for `rho <= 0.42`, `2` for
-`rho > 0.42`, wavenumber `k = 5.5`), then trains a pure NumPy/SciPy
-2-hidden-layer `tanh` MLP via L-BFGS-B with:
+[`surrogate.py`](spinodal_pytopo3d/surrogate.py) 在有序单纯形 `0 <= theta1 <= theta2 <= theta3 <= 90` 上并行采样构建支持断点续算的 3D PBC 数据集，结合 6 倍精确 `S3` 坐标轴置换增强与密度自适应多实现平均（`rho <= 0.42` 取 `4` 次随机实现、`rho > 0.42` 取 `2` 次，波数 `k = 5.5`），随后基于纯 NumPy/SciPy（L-BFGS-B）训练双隐层 `tanh` 代理网络：
 
-- **Cholesky log-diagonal output head** (`C_norm = L L^T`, `L_ii = exp(y_i) > 0`,
-  shear `exp(y_{6..8}) > 0`) guaranteeing **strict positive-definiteness
-  `C^H > 0` everywhere**;
-- **Exact `S3` Reynolds group averaging** (equivariance error **`1.11e-16`**);
-- **Exact analytic 4D Jacobian** `dC^H / d(rho, theta1, theta2, theta3)`
-  verified against central finite differences to **`2.34e-10`**
-  ([`_surrogate_check.py`](spinodal_pytopo3d/_surrogate_check.py)).
+- **Cholesky 对数对角输出头**（`C_norm = L L^T`，`L_ii = exp(y_i) > 0`，剪切项 `exp(y_{6..8}) > 0`），从数学结构上保证**任意输入处等效弹性矩阵严格正定 `C^H > 0`**；
+- **精确 `S3` Reynolds 群平均**（坐标轴置换等变误差 **`1.11e-16`**）；
+- **精确 4D 解析雅可比矩阵** `dC^H / d(rho, theta1, theta2, theta3)`（由 [`_surrogate_check.py`](spinodal_pytopo3d/_surrogate_check.py) 对比中心有限差分验证至 **`2.34e-10`**，并采用分块前向模式 BLAS 实现 3 倍求导加速）。
 
-Out-of-sample accuracy on the independent unseen `N=32^3` test set (`n = 24`):
+在独立未见 `N=32^3` 测试集（`n = 24`）上的泛化精度对比：
 
-| Surrogate Version | Hidden Layer | Test `R^2` | Test Rel. Frob Error | Low-Density (`rho <= 0.45`) Error | `min_eig(C^H)` |
+| 代理模型版本 | 隐层结构 | 测试集 `R^2` | 测试集相对 Frobenius 误差 | 低密度区（`rho <= 0.45`）误差 | 最小特征值 `min_eig(C^H)` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `N=24^3` (2 realizations, `k=4.5`) | `(32, 32)` | `0.99509` | `5.37%` | `10.38%` | `0.01299` |
-| **`N=32^3` (2–4 realizations, `k=5.5`, default)** | **`(40, 40)`** | **`0.99722`** | **`4.00%` (-25.5%)** | **`7.24%` (-30.3%)** | **`0.01779`** |
+| `N=24^3`（2 次实现，`k=4.5`） | `(32, 32)` | `0.99509` | `5.37%` | `10.38%` | `0.01299` |
+| **`N=32^3`（2–4 次实现，`k=5.5`，默认）** | **`(40, 40)`** | **`0.99722`** | **`4.00%`（-25.5%）** | **`7.24%`（-30.3%）** | **`0.01779`** |
 
-![Surrogate Parity and Continuous Morphing](docs/images/surrogate_accuracy.png)
+![代理模型拟合精度与连续构型渐变曲线](docs/images/surrogate_accuracy.png)
 
-![N=32^3 Surrogate Upgrade Comparison](docs/images/surrogate_n32_upgrade.png)
+![N=32^3 与 N=24^3 代理模型精度升级对比](docs/images/surrogate_n32_upgrade.png)
 
-### 4. Continuous Multiscale 3D Benchmarks
+### 4. 连续角三维多尺度基准算例
 
-[`continuous_fea.py`](spinodal_pytopo3d/continuous_fea.py) and
-[`run_continuous_spinodoid.py`](spinodal_pytopo3d/run_continuous_spinodoid.py)
-jointly optimize `[z, Frac, theta1/90, theta2/90, theta3/90]` via **Svanberg
-MMA** (handling sign-indefinite `dc/dtheta_k` gradients with closed-form
-Euclidean projection onto `theta1 + theta2 + theta3 >= 30 deg` and spatial
-`theta` filtering) coupled with **Riemannian `SO(3)`** orientation updates,
-supporting both single- and multi-loadcase compliance minimization (gated by
-[`_continuous_check.py`](spinodal_pytopo3d/_continuous_check.py)).
+[`continuous_fea.py`](spinodal_pytopo3d/continuous_fea.py) 与 [`run_continuous_spinodoid.py`](spinodal_pytopo3d/run_continuous_spinodoid.py) 采用 **Svanberg MMA**（支持变号梯度 `dc/dtheta_k`，内置闭式欧氏投影保证 `theta1 + theta2 + theta3 >= 30 deg` 与 `theta` 空间过滤）耦合**黎曼 `SO(3)` 旋转更新**，同步优化 `[z, Frac, theta1/90, theta2/90, theta3/90, U]` 六大场量，支持单工况与多工况柔度最小化（由 [`_continuous_check.py`](spinodal_pytopo3d/_continuous_check.py) 验证灵敏度与体积守恒）。
 
-All benchmarks start from a neutral uniform `(45, 45, 45)` morphology and
-compare against solid-isotropic SIMP (`f0`) and fixed single-class spinodoids
-under the exact same surrogate, optimizer, and continuation schedule:
+以下三个基准算例均从完全中性的均匀 `(45, 45, 45)` 构型出发，在完全相同的代理模型、优化器和延拓策略下与实心 SIMP（`f0`）及固定单类旋节线进行公平对比：
 
-| 3D Benchmark (Effective Full Domain) | `volfrac` | Fixed Iso `f/f0` | Fixed Col `f/f0` | Fixed Lam `f/f0` | **Continuous `f/f0`** | Gain vs Fixed Col | Spontaneously Discovered Architecture |
+| 三维基准算例（等效全域尺寸） | `volfrac` | 固定 Iso `f/f0` | 固定 Col `f/f0` | 固定 Lam `f/f0` | **连续角 `f/f0`** | 相比固定 Col 收益 | 优化器自发涌现的多尺度构型 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **Cantilever** (`36x16x16`, tip load) | `0.10` | `1.478` | `1.124` | `1.159` | **`1.093`** | `-2.75%` | `70.4% Col` flanges + `29.6% Lam` shear web |
-| **3D MBB Beam** (`96x16x16`, line load, `N=32^3`) | `0.08` | `1.430` | `1.029` | `0.995` | **`0.980`** | `-4.80%` | `84.6% Col` Warren truss + `15.4% Lam` gusset nodes |
-| **Multi-Load Bending + Torsion** (`32x12x12`, 2-RHS, `N=32^3`) | `0.14` | `1.219` | `0.957` | `0.877` | **`0.859`** | **`-10.22%`** | `91.0% Lam` hollow torsion box + `9.0% Col` bending root |
+| **三维悬臂梁**（`36x16x16`，端部集中载荷） | `0.10` | `1.478` | `1.124` | `1.159` | **`1.093`** | `-2.75%` | `70.4% Col` 上下拉压翼缘 + `29.6% Lam` 剪切腹板 |
+| **三维 MBB 梁**（`96x16x16`，线载荷，`N=32^3`） | `0.08` | `1.430` | `1.029` | `0.995` | **`0.980`** | `-4.80%` | `84.6% Col` Warren 桁架杆件 + `15.4% Lam` 节点加劲板 |
+| **多工况弯曲+纯扭箱梁**（`32x12x12`，2-RHS，`N=32^3`） | `0.14` | `1.219` | `0.957` | `0.877` | **`0.859`** | **`-10.22%`** | `91.0% Lam` 薄壁闭口抗扭箱 + `9.0% Col` 根部抗弯翼缘 |
 
-#### 4a. 3D Deep Cantilever (`36x16x16` Full): Columnar Flanges + Lamellar Shear Web
+#### 4a. 三维深悬臂梁（`36x16x16` 全域）：柱状翼缘 + 层状剪切腹板
 
-![Continuous Cantilever Convergence](docs/images/continuous_topopt_convergence.png)
+![连续角悬臂梁收敛曲线对比](docs/images/continuous_topopt_convergence.png)
 
-![Continuous Cantilever Multi-Field 3D](docs/images/continuous_multifield_3d.png)
+![连续角悬臂梁三维多场分布](docs/images/continuous_multifield_3d.png)
 
-![Continuous Cantilever Seamless Embedded Microstructure](docs/images/continuous_embedded_micro.png)
+![连续角悬臂梁无缝嵌入微结构](docs/images/continuous_embedded_micro.png)
 
-#### 4b. High-Resolution 3D MBB Beam (`96x16x16` Full, `N=32^3` Surrogate): Warren Truss + Lamellar Gussets (`f/f0 = 0.980`)
+#### 4b. 高分辨率三维 MBB 梁（`96x16x16` 全域，`N=32^3` 代理模型）：Warren 桁架 + 层状节点板（`f/f0 = 0.980`）
 
-![Continuous MBB Convergence](docs/images/mbb_cont_convergence.png)
+![连续角 MBB 梁收敛曲线对比](docs/images/mbb_cont_convergence.png)
 
-![Continuous MBB Multi-Field 3D](docs/images/mbb_cont_multifield.png)
+![连续角 MBB 梁三维多场分布](docs/images/mbb_cont_multifield.png)
 
-![Continuous MBB Seamless Embedded Microstructure](docs/images/mbb_cont_embedded_micro.png)
+![连续角 MBB 梁无缝嵌入微结构](docs/images/mbb_cont_embedded_micro.png)
 
-![Continuous MBB 1-Bit DLP/SLA Print Slices](docs/images/mbb_cont_slices.png)
+![连续角 MBB 梁 1-Bit DLP/SLA 打印切片](docs/images/mbb_cont_slices.png)
 
-#### 4c. Multi-Loadcase 3D Bending + Torsion Box Beam (`32x12x12` Full, `N=32^3` Surrogate, `f/f0 = 0.859`, Watertight STL)
+#### 4c. 多工况三维弯曲 + 扭转箱梁（`32x12x12` 全域，`N=32^3` 代理模型，`f/f0 = 0.859`，水密 STL）
 
-![Multi-Load Bending+Torsion Convergence](docs/images/bt_cont_convergence.png)
+![多工况弯扭箱梁收敛曲线对比](docs/images/bt_cont_convergence.png)
 
-![Multi-Load Bending+Torsion Multi-Field and Hollow Cutaway](docs/images/bend_torsion_cont_multifield.png)
+![多工况弯扭箱梁多场分布与空心剖切图](docs/images/bend_torsion_cont_multifield.png)
 
-![Multi-Load Bending+Torsion Seamless Embedded Microstructure](docs/images/bend_torsion_cont_embedded_micro.png)
+![多工况弯扭箱梁无缝嵌入微结构](docs/images/bend_torsion_cont_embedded_micro.png)
 
-![Multi-Load Bending+Torsion 1-Bit DLP/SLA Print Slices](docs/images/bend_torsion_cont_slices.png)
+![多工况弯扭箱梁 1-Bit DLP/SLA 打印切片](docs/images/bend_torsion_cont_slices.png)
 
 ```powershell
-# High-resolution 3D MBB beam (96x16x16 full) + printable STL & 1-bit print slices
+# 高分辨率三维 MBB 梁（96x16x16 全域）+ 可打印 STL 与 1-bit 打印切片
 py -3.13 -m spinodal_pytopo3d.run_continuous_spinodoid `
     --problem mbb --nelx 48 --nely 8 --nelz 16 --volfrac 0.08 --rmin 1.6 `
     --maxiter 160 --load edge --symmetry quarter --compare `
     --save-stl --slice-dir spinodal_pytopo3d/results/mbb_slices --spc 5 --m-wave 1.6 --cell-mm 2.0
 
-# Multi-loadcase 3D Bending + Torsion box beam (32x12x12 full) + watertight STL & slices
+# 多工况三维弯曲 + 扭转箱梁（32x12x12 全域）+ 水密 STL 与切片
 py -3.13 -m spinodal_pytopo3d.run_continuous_spinodoid `
     --problem bend_torsion --nelx 32 --nely 12 --nelz 12 --volfrac 0.14 --rmin 1.5 `
     --maxiter 150 --compare `
@@ -217,151 +164,83 @@ py -3.13 -m spinodal_pytopo3d.run_continuous_spinodoid `
 
 ---
 
-## Optimizer, Physics & Post-Processing Upgrades
+## 优化器、物理修正与后处理升级
 
-Beyond the original Fig. 5 reproduction, the core single-class codebase includes
-the following verified upgrades:
+在原版 Fig. 5 单类复现的基础上，核心求解框架已完成以下经自测门禁验证的系统级升级：
 
-1. **Physics & symmetry fixes**:
-   - `simp_baseline.py` uses `isotropic_unit_KE` from `fea_element.py` (fixing
-     the 35.84x compliance error from mixing PyTopo3D's x-first `lk_H8` with
-     y-first `build_edof`; gated by `_bar_check.py`).
-   - `fast_filter.py` adds exact mirror-symmetric boundary filtering
-     (`mirror_y0=True`, `mirror_x0=True`) for half-domain cantilevers and
-     quarter-symmetry 3D MBB beams (`_filter_check.py`, `_sym_check.py`).
-   - `run_cantilever.py` reports solid-masked (`rho_bar >= 0.5`) `Frac`
-     statistics and Sigmund's grayness measure `M_nd`.
-2. **Svanberg MMA, Coupled OC & Gimbal-Lock-Free `SO(3)`**:
-   - [`mma.py`](spinodal_pytopo3d/mma.py) implements Krister Svanberg's
-     primal-dual interior-point `MMASolver` for general multi-constraint
-     problems (`_mma_check.py`).
-   - `spinodal_material.py` & `optimizer.py` add Lie-algebra exponential-map
-     rotation updates `U_{k+1} = exp([dw]_x) U_k` (`RiemannianSO3Updater`,
-     eliminating Euler gimbal lock at `beta = +-pi/2`; `_so3_check.py`) and
-     unbiased isotropic principal-stress initialization
-     (`SpinodalFEA.isotropic_principal_frame`).
-   - `ALGradientUpdater` / `SIGradientUpdater` add mesh-invariant `scale_dg=True`,
-     and `--optimizer {al,si,oc,mma}` selects the optimization scheme cleanly.
-3. **3D MBB Driver & Upgraded Microstructure/Streamline Rendering**:
-   - [`run_mbb.py`](spinodal_pytopo3d/run_mbb.py) adds a quarter/half/full 3D
-     spinodal MBB beam benchmark (`MMA + SO(3)` default).
-   - `render_spinodal.py` uses exact `C^1` variance-normalized smoothstep GRF
-     blending, void-block skipping, exact `SO(3)` conjugate mirroring
-     (`mirror_fields_y`, `mirror_fields_x`), and 6-connectivity +
-     boundary-closed `extract_largest()` decluttering.
-   - `render_streamlines.py` uses nematic structure-tensor smoothing and
-     vectorized bidirectional RK4 tracing (`--mirror-y`, `--mirror-x`).
-   - `slice_print.py` supports `--mirror-y` and 1-bit Pillow PNG slicing;
-     `export.py` supports `--mirror-y` and structured VTK ImageData (`--vti`).
+1. **物理建模与对称性修正**：
+   - `simp_baseline.py` 统一采用 `fea_element.py` 的 `isotropic_unit_KE`（彻底消除原 PyTopo3D 中 x-优先 `lk_H8` 与 y-优先 `build_edof` 混用导致的 35.84 倍柔度错误；由 `_bar_check.py` 门禁验证）。
+   - `fast_filter.py` 新增精确镜像对称边界滤波（`mirror_y0=True`, `mirror_x0=True`），支撑半域悬臂梁与四分之一对称三维 MBB 梁计算（由 `_filter_check.py`、`_sym_check.py` 门禁验证）。
+   - `run_cantilever.py` 输出实体掩膜（`rho_bar >= 0.5`）下的微结构密度 `Frac` 统计以及 Sigmund 灰度指标 `M_nd`。
+2. **Svanberg MMA、耦合 OC 与无万向锁 `SO(3)` 旋转优化**：
+   - [`mma.py`](spinodal_pytopo3d/mma.py) 实现 Krister Svanberg 原对偶内点法 `MMASolver`，支持任意多约束一般优化问题（`_mma_check.py`）。
+   - `spinodal_material.py` 与 `optimizer.py` 实现李代数指数映射旋转更新 `U_{k+1} = exp([dw]_x) U_k`（`RiemannianSO3Updater`，彻底根除欧拉角在 `beta = +-pi/2` 处的万向锁奇异；`_so3_check.py`），并加入无偏各向同性主应力框架初始化（`SpinodalFEA.isotropic_principal_frame`）。
+   - `ALGradientUpdater` / `SIGradientUpdater` 新增网格无关梯度归一化 `scale_dg=True`，并通过 `--optimizer {al,si,oc,mma}` 统一选择优化器。
+3. **三维 MBB 驱动与微结构/主应力流线渲染升级**：
+   - [`run_mbb.py`](spinodal_pytopo3d/run_mbb.py) 提供四分之一/二分之一/全域三维旋节线 MBB 梁算例（默认 `MMA + SO(3)`）。
+   - `render_spinodal.py` 采用精确 `C^1` 方差归一化平滑过渡 GRF 混合、空域跳块加速、精确 `SO(3)` 共轭镜像（`mirror_fields_y`, `mirror_fields_x`）以及 6-连通去碎渣 + 边界闭合 `extract_largest()`。
+   - `render_streamlines.py` 采用向列相结构张量平滑与向量化双向 RK4 流线追踪（支持 `--mirror-y`、`--mirror-x`）。
+   - `slice_print.py` 支持 `--mirror-y` 与 Pillow 1-bit PNG 切片；`export.py` 支持 `--mirror-y` 与结构化 VTK ImageData（`--vti`）。
 
-![MMA vs OC Cantilever Convergence](docs/images/mma_cantilever_convergence.png)
+![MMA 与 OC 悬臂梁收敛性能对比](docs/images/mma_cantilever_convergence.png)
 
-![Single-Class 3D MBB Truss MMA+SO(3)](docs/images/mma_mbb_truss_iso.png)
+![单类三维 MBB 桁架 MMA+SO(3) 等轴视图](docs/images/mma_mbb_truss_iso.png)
 
-![Single-Class 3D MBB Principal-Stress Streamlines](docs/images/mma_mbb_streamlines.png)
+![单类三维 MBB 主刚度轴向列相流线](docs/images/mma_mbb_streamlines.png)
 
 ---
 
-## Adv. Mater. 2022 Fig. 5 Reproduction
+## Adv. Mater. 2022 Fig. 5 算例重算与对比
 
-All Fig. 5 cantilever benchmarks (`72x24x24` full, `72x12x24` half-y,
-`108x18x36` half-y, and the paper's full `180x30x60` **324,000-element /
-1.01M-DOF** half-domain mesh) have been **recomputed end-to-end with the
-current flagship solver stack** on a local NVIDIA RTX 5000 Ada (16 GB):
+原 README 中的全套 Fig. 5 悬臂梁基准算例（`72x24x24` 全域、`72x12x24` 半域、`108x18x36` 半域，以及论文全分辨率 `180x30x60` **324,000 单元 / 101 万自由度**半域网格）已全部基于**当前版本旗舰代码**在本地 NVIDIA RTX 5000 Ada（16 GB）上**端到端重新计算**：
 
-- **Optimizer & Projection**: Svanberg MMA (`--fig5 --optimizer mma`) with
-  coupled `p`-continuation `[1.0, 1.5, 2.0, 2.5, 3.0]` followed by
-  multiplicative Heaviside sharpening (`beta: 1 -> 25.0`), driving **both**
-  solid-isotropic baselines (`f0`) and spinodal designs to crisp binary fields
-  (`M_nd = 0.09% - 1.77%`) at exact target volume (`V = 5.00%`);
-- **Orientation & Symmetry**: Gimbal-lock-free Riemannian `SO(3)` rotations
-  (`--so3`), unbiased isotropic principal-stress orientation seeding
-  (`--init-orient-from-stress`), exact mirror-symmetric density filtering
-  (`mirror_y0=True`), and consistent half-domain tip load (`F_half = -0.5`,
-  so `c_half = 0.5 * c_full`);
-- **Large-Scale Performance**: `np.bincount` sparse assembly (~10x faster at
-  324k elements), exact **FP64 sync-amortized GPU Jacobi-PCG**
-  (`_cg_gpu_fp64`, `check_every=25`, ~7x faster than multi-core `PyPardiso` at
-  70k elements and `11.8 s` cold solve at 1.01M DOFs), and 3x faster
-  forward-mode BLAS surrogate Jacobian evaluation;
-- **Head-to-Head Continuous-Angle Comparison**: Every mesh tier (`72`, `108`,
-  `180`) is directly benchmarked against our **Continuous-Angle Spinodoid**
-  optimizer (`run_continuous_spinodoid.py --fig5`, `N=32^3` SPD surrogate)
-  under identical geometry, loading, volume fraction, filter radius, and
-  `beta -> 25` continuation.
+- **优化器与清晰投影**：采用 Svanberg MMA（`--fig5 --optimizer mma`），配合 `p`-延拓 `[1.0, 1.5, 2.0, 2.5, 3.0]` 与乘法 Heaviside 锐化（`beta: 1 -> 25.0`），将**实心基准 `f0` 与旋节线结构同步推进至清晰 0/1 解**（`M_nd = 0.09% - 1.77%`），且精确满足 `V = 5.00%` 体积约束；
+- **取向与对称性**：启用无万向锁黎曼 `SO(3)` 旋转（`--so3`）、无偏各向同性主应力取向初始化（`--init-orient-from-stress`）、精确镜像对称密度滤波（`mirror_y0=True`）及严格一致的半域载荷（`F_half = -0.5`，保证 `c_half = 0.5 * c_full`）；
+- **大规模求解加速**：`np.bincount` 稀疏装配（324k 单元提速约 10 倍）、**精确 FP64 同步摊销 GPU Jacobi-PCG**（`_cg_gpu_fp64`，`check_every=25`，70k 单元比多核 `PyPardiso` 快约 7 倍，101 万自由度冷启动单次求解仅 `11.8 s`），以及 3 倍加速的前向模式 BLAS 代理雅可比求导；
+- **全分辨率连续角直接对照**：在 `72`、`108`、`180` 三个分辨率层级上，均在完全相同的几何、载荷、体积约束、滤波半径和 `beta -> 25` 延拓下，同步运行**连续角 Spinodoid** 优化（`run_continuous_spinodoid.py --fig5`，`N=32^3` 严格 SPD 代理模型）开展直接对比。
 
-### Cross-Resolution Summary & Physical Analysis
+### 跨分辨率结果总览与物理解析
 
-![Fig. 5 MMA+SO(3) Scaling and Continuous-Angle Comparison](docs/images/fig5_mma_scaling_summary.png)
+![Fig. 5 MMA+SO(3) 跨分辨率收敛与连续角对比总结](docs/images/fig5_mma_scaling_summary.png)
 
-All half-domain compliances below use the consistent symmetry load
-`F_half = -0.5` (`c_half = 0.5 * c_full`):
+下表全部半域柔度均统一采用对称载荷 `F_half = -0.5`（满足 `c_half = 0.5 * c_full`）：
 
-| Effective Full Mesh (`half-y` Grid, DOFs) | Crisp Solid SIMP `f0` (`M_nd`) | Columnar Shell `f` / `f/f0` (`vol`, `M_nd`) | Columnar Truss `f` / `f/f0` (`Frac>=0.65`, `M_nd`) | **Continuous-Angle `f` / `f/f0`** (`Gain vs Col`) | Continuous Mix (`Col / Lam`) |
+| 等效全域网格（`half-y` 网格 / 自由度） | 清晰实心 SIMP `f0` (`M_nd`) | 单类柱状 Shell `f` / `f/f0` (`vol`, `M_nd`) | 单类柱状 Truss `f` / `f/f0` (`Frac>=0.65`, `M_nd`) | **连续角 Spinodoid `f` / `f/f0`**（较单类降幅） | 连续角构型配比（`Col / Lam`） |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **`72x24x24`** (`72x12x24`, 68k DOFs) | `30.215` (`0.14%`) | `123.253` / **`4.079`** (`5.00%`, `0.09%`) | `35.252` / **`1.167`** (`68.6%`, `0.10%`) | `32.246` / **`1.067`** (**`-8.53%`**) | `80.2% / 19.8%` |
-| **`108x36x36`** (`108x18x36`, 221k DOFs) | `20.524` (`0.45%`) | `84.341` / **`4.109`** (`5.00%`, `0.56%`) | `22.664` / **`1.104`** (`79.2%`, `0.40%`) | `21.176` / **`1.032`** (**`-6.57%`**) | `71.6% / 28.4%` |
-| **`180x60x60`** (`180x30x60`, **1.01M DOFs**) | `12.548` (`0.81%`) | `55.360` / **`4.412`** (`5.00%`, `1.08%`) | `14.041` / **`1.119`** (`90.8%`, `1.74%`) | `13.183` / **`1.051`** (**`-6.11%`**) | `76.3% / 23.7%` |
+| **`72x24x24`**（`72x12x24`，6.8 万 DOF） | `30.215` (`0.14%`) | `123.253` / **`4.079`** (`5.00%`, `0.09%`) | `35.252` / **`1.167`** (`68.6%`, `0.10%`) | `32.246` / **`1.067`**（**`-8.53%`**） | `80.2% / 19.8%` |
+| **`108x36x36`**（`108x18x36`，22.1 万 DOF） | `20.524` (`0.45%`) | `84.341` / **`4.109`** (`5.00%`, `0.56%`) | `22.664` / **`1.104`** (`79.2%`, `0.40%`) | `21.176` / **`1.032`**（**`-6.57%`**） | `71.6% / 28.4%` |
+| **`180x60x60`**（`180x30x60`，**101 万 DOF**） | `12.548` (`0.81%`) | `55.360` / **`4.412`** (`5.00%`, `1.08%`) | `14.041` / **`1.119`** (`90.8%`, `1.74%`) | `13.183` / **`1.051`**（**`-6.11%`**） | `76.3% / 23.7%` |
 
-**Key scientific findings from recomputing Fig. 5 with MMA + `SO(3)` + crisp `beta = 25`:**
+**基于当前版本 MMA + `SO(3)` + 清晰 `beta = 25` 重算得出的核心物理与数值结论：**
 
-1. **Every design is 15%–58% stiffer in absolute compliance than the legacy AL archive.**
-   Auditing the saved legacy `v3`–`v7` `.npz` files showed that legacy AL
-   stopped at blurry `beta = 4.0` (`M_nd = 7.4%–8.6%`) and applied an
-   unhalved `F = -1.0` on the half-y symmetry plane (scaling legacy half-y
-   compliances by `4x`). After normalizing to identical `F_half = -0.5` at
-   the 324k paper resolution (`180x30x60`):
-   - **Solid SIMP baseline `f0`**: `20.461 -> 12.548` (**`-38.7%`** compliance);
-   - **Columnar shell `f`**: `130.450 -> 55.360` (**`-57.6%`** vs legacy AL,
-     **`-30.2%`** vs legacy SI `79.296`);
-   - **Columnar truss `f`**: `17.569 -> 14.041` (**`-20.1%`** vs legacy `v6paper`,
-     **`-35.3%`** vs legacy `v7seed` `21.714`);
-   - **Continuous-angle spinodoid `f`**: **`13.183`** (**`-25.0%`** vs legacy
-     `v6paper` truss, **`-6.11%`** vs current MMA columnar truss).
-2. **Both legacy 324k-element pathologies are 100% eliminated.**
-   - *Shell volume stall cured*: Legacy AL collapsed to `2.67%` volume
-     (`f/f0 = 6.38`) and `--si-schedule` stalled at `3.92%` (`f/f0 = 3.99`);
-     MMA hits exact **`5.00%`** volume with `M_nd = 1.08%`.
-   - *Orientation-seeding paradox cured*: Legacy `v7seed` starved to `4.32%`
-     volume (`f/f0 = 1.061`); MMA + `SO(3)` + unbiased isotropic principal-frame
-     seeding simultaneously achieves exact volume (`5.02%`), **`90.8%`** of
-     solid elements at `Frac >= 0.65` (matching Senhora 2022's bounds-seeking
-     behavior `>60%`), and the stiffest columnar truss (`f = 14.041`).
-3. **Why crisp `f/f0` shifts from blurry `0.86` to `1.10–1.12` (Columnar) and
-   `1.03–1.05` (Continuous) on the single-node tip cantilever.**
-   At blurry `beta = 4.0` (`M_nd ~ 8.4%`), SIMP `p = 3` heavily eroded the gray
-   surface halo of the solid baseline `f0`, artificially inflating `f0`
-   relative to porous spinodal structures. Once **both** solid SIMP and
-   spinodal designs are sharpened to crisp `0/1` (`M_nd <= 1.7%`), solid SIMP
-   reclaims the Voigt axial efficiency bound (`E_33^col(0.7)/0.7 = 0.936 < 1.0`)
-   and avoids local indentation beneath the single-node point load. In
-   contrast, under distributed or multi-axis loads where bending/torsion
-   geometry outweighs local Voigt stiffness, porous continuous spinodoids
-   genuinely outperform crisp `beta = 25` solid SIMP (`96x16x16` MBB
-   `f/f0 = 0.980`, `32x12x12` Bending+Torsion `f/f0 = 0.859`).
-4. **Continuous-angle spinodoid beats single-class columnar at every resolution.**
-   Allowing `(theta1, theta2, theta3)` to evolve continuously cuts compliance
-   by **`-8.53%`** (`72`), **`-6.57%`** (`108`), and **`-6.11%`** (`180`,
-   324k elements) by spontaneously placing **`72%–80%` columnar** chords along
-   primary tension/compression trajectories and **`20%–28%` lamellar** plates
-   inside the shear web and nodal joints.
+1. **所有设计的绝对刚度均比旧版 AL 归档大幅提升 15%–58%。**
+   核查历史归档 `v3`–`v7` `.npz` 发现，旧版 AL 仅推进至模糊投影 `beta = 4.0`（`M_nd = 7.4%–8.6%`），且旧版半域在对称面上施加了未减半的 `F = -1.0`（导致旧版半域柔度数值放大 4 倍）。在归一化至相同载荷 `F_half = -0.5` 后，在论文级 324k 单元（`180x30x60`）上对比：
+   - **实心 SIMP 基准 `f0`**：`20.461 -> 12.548`（柔度降低 **`-38.7%`**）；
+   - **柱状 Shell `f`**：`130.450 -> 55.360`（较旧版 AL 降低 **`-57.6%`**，较旧版 SI `79.296` 降低 **`-30.2%`**）；
+   - **柱状 Truss `f`**：`17.569 -> 14.041`（较旧版 `v6paper` 降低 **`-20.1%`**，较旧版 `v7seed` `21.714` 降低 **`-35.3%`**）；
+   - **连续角 Spinodoid `f`**：**`13.183`**（较旧版 `v6paper` Truss 降低 **`-25.0%`**，较当前 MMA 单类柱状 Truss 再降 **`-6.11%`**）。
+2. **旧版 324k 网格的两大数值病态被 100% 根除。**
+   - *Shell 体积停滞彻底修复*：旧版 AL 在 324k 网格上体积塌缩至 `2.67%`（`f/f0 = 6.38`），`--si-schedule` 亦停滞在 `3.92%`（`f/f0 = 3.99`）；当前 MMA 精准收敛至 **`5.00%`** 且灰度 `M_nd = 1.08%`。
+   - *主应力取向初值悖论彻底修复*：旧版 `v7seed` 体积欠饱和（`4.32%`）导致柔度恶化（`f/f0 = 1.061`）；当前 MMA + `SO(3)` + 无偏各向同性主应力初值同时实现精确体积（`5.02%`）、**`90.8%`** 实体单元趋向上界 `Frac >= 0.65`（完全符合 Senhora 2022 论文 `>60%` 的趋上限特征）以及更优刚度（`f = 14.041`）。
+3. **为何在清晰 `beta = 25` 下，单点悬臂梁的 `f/f0` 从旧版模糊的 `0.86` 变为 `1.10–1.12`（单类柱状）与 `1.03–1.05`（连续角）。**
+   在旧版模糊投影 `beta = 4.0`（`M_nd ~ 8.4%`）下，SIMP `p = 3` 严重削弱了实心基准 `f0` 表面厚重的灰色边界层，从而人为抬高了 `f0`（相对多孔旋节线更为不利）。当实心 SIMP 与旋节线结构**同步收敛到清晰 0/1（`M_nd <= 1.7%`）**后，实心材料恢复了其在 Voigt 轴向刚度界限上的理论优势（`E_33^col(0.7)/0.7 = 0.936 < 1.0`），并避免了单节点集中载荷下的局部压入柔度损失。与之形成鲜明对照，在分布式载荷或多轴弯扭工况下（如 `96x16x16` MBB 梁 `f/f0 = 0.980`、`32x12x12` 弯扭箱梁 `f/f0 = 0.859`），多孔连续角旋节线即使对比清晰 `beta = 25` 实心 SIMP 依然实现真实刚度反超。
+4. **连续角 Spinodoid 在全部三个分辨率下稳定超越单类柱状结构。**
+   放开 `(theta1, theta2, theta3)` 连续演化后，柔度在 `72`、`108`、`180`（324k 单元）网格上分别降低 **`-8.53%`**、**`-6.57%`** 与 **`-6.11%`**，优化器在所有尺度下均稳定自发配置 **`72%–80%` 柱状（Columnar）**主承力弦杆与 **`20%–28%` 层状（Lamellar）**剪切腹板/节点加劲区。
 
 ---
 
-### Half-Domain Symmetry Verification (72x24x24 vs 72x12x24)
+### 半域对称性验证（72x24x24 vs 72x12x24）
 
-`--symmetry half-y` applies `u_y = 0` on `y = 0`, halves the symmetry-plane
-nodal load (`F_half = -0.5`), and activates exact mirror-symmetric density
-filtering (`mirror_y0=True`, verified to machine precision by `_sym_check.py`):
+`--symmetry half-y` 在对称面 `y = 0` 上施加 `u_y = 0` 法向约束，将对称面节点载荷精确减半（`F_half = -0.5`），并启用精确镜像对称密度滤波（`mirror_y0=True`，由 `_sym_check.py` 验证至机器精度）：
 
 ```powershell
-# Full-domain 72x24x24 reference (MMA + SO(3) + GPU)
+# 全域 72x24x24 对照基准（MMA + SO(3) + GPU）
 py -3.13 -u -m spinodal_pytopo3d.run_cantilever `
     --nelx 72 --nely 24 --nelz 24 --volfrac 0.05 --maxiter 320 `
     --case both --fig5 --optimizer mma --init-orient-from-stress `
     --use-gpu --tag _mma72full
 
-# Half-domain 72x12x24 symmetry counterpart (single-class + continuous-angle)
+# 半域 72x12x24 对称算例（单类 + 连续角）
 py -3.13 -u -m spinodal_pytopo3d.run_cantilever `
     --nelx 72 --nely 12 --nelz 24 --volfrac 0.05 --maxiter 320 `
     --case both --fig5 --optimizer mma --init-orient-from-stress `
@@ -372,20 +251,19 @@ py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
     --maxiter 320 --load tip --symmetry half-y --fig5 --use-gpu --tag _mma72half
 ```
 
-| Run (`72` Tier, `beta = 25`) | Saved Field | Solid `f0` | Shell `f/f0` (`vol`, `M_nd`) | Truss `f/f0` (`Frac>=0.65`, `M_nd`) | Continuous `f/f0` (`Mix`) |
+| 算例（`72` 级网格，`beta = 25`） | 保存场文件 | 实心 `f0` | Shell `f/f0` (`vol`, `M_nd`) | Truss `f/f0` (`Frac>=0.65`, `M_nd`) | 连续角 `f/f0`（构型配比） |
 | --- | --- | ---: | ---: | ---: | --- |
-| **Full `72x24x24`** (`F = -1.0`) | `cantilever_*_mma72full.npz` | `60.336` | **`4.009`** (`5.00%`, `0.12%`) | **`1.129`** (`88.0%`, `0.15%`) | -- |
-| **Half `72x12x24`** (`F = -0.5`) | `cantilever_*_mma72half.npz` | `30.215` (`2*f0 = 60.429`, **`0.15%`** diff) | **`4.079`** (`5.00%`, `0.09%`, `1.7%` diff) | **`1.167`** (`68.6%`, `0.10%`, `3.3%` diff) | **`1.067`** (`-8.53%` vs Col; `80% Col / 20% Lam`) |
-| *Legacy full `v3` (`beta = 4.0`)* | `cantilever_*_fig5v3.npz` | `100.133` | `2.895` (`4.97%`, `8.56%`) | `0.917` (`37.0%`, `7.43%`) | -- |
+| **全域 `72x24x24`**（`F = -1.0`） | `cantilever_*_mma72full.npz` | `60.336` | **`4.009`** (`5.00%`, `0.12%`) | **`1.129`** (`88.0%`, `0.15%`) | -- |
+| **半域 `72x12x24`**（`F = -0.5`） | `cantilever_*_mma72half.npz` | `30.215`（`2*f0 = 60.429`，误差 **`0.15%`**） | **`4.079`** (`5.00%`, `0.09%`，差 `1.7%`) | **`1.167`** (`68.6%`, `0.10%`，差 `3.3%`) | **`1.067`**（较单类 `-8.53%`；`80% Col / 20% Lam`） |
+| *旧版全域 `v3`（`beta = 4.0`）* | `cantilever_*_fig5v3.npz` | `100.133` | `2.895` (`4.97%`, `8.56%`) | `0.917` (`37.0%`, `7.43%`) | -- |
 
-![72x24x24 MMA+SO(3) & Continuous-Angle Gallery](docs/images/fig5_mma72_gallery.png)
+![72x24x24 MMA+SO(3) 与连续角微结构四联展示图](docs/images/fig5_mma72_gallery.png)
 
 ---
 
-### Resolution Sprint (108x18x36 Half-Domain, 70k Elements)
+### 中尺度加密冲刺（108x18x36 半域，7 万单元）
 
-Half-domain `108x18x36` (effective full `108x36x36`, 69,984 half-domain
-elements, ~221k DOFs) using sync-amortized FP64 GPU PCG (`_cg_gpu_fp64`):
+半域 `108x18x36`（等效全域 `108x36x36`，69,984 半域单元，约 22.1 万自由度），基于同步摊销 FP64 GPU PCG（`_cg_gpu_fp64`）求解：
 
 ```powershell
 py -3.13 -u -m spinodal_pytopo3d.run_cantilever `
@@ -399,25 +277,23 @@ py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
     --no-baseline --tag _mma108
 ```
 
-| `108x18x36` Half-y Run (Normalized `F_half = -0.5`) | Saved Field | Compliance `f` (`vs Legacy`) | `f/f0` | `vol` | `M_nd` | `Frac>=0.65` / Morphology |
+| `108x18x36` 半域算例（统一归一化 `F_half = -0.5`） | 保存场文件 | 柔度 `f`（对比旧版） | `f/f0` | `vol` | `M_nd` | `Frac>=0.65` / 构型分布 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Crisp Solid SIMP (`MMA`, `beta = 25`)** | (`f0` in `mma108.npz`) | **`20.524`** (`-42.9%`) | `1.000` | `5.00%` | `0.45%` | Solid isotropic |
-| **Columnar Shell (`MMA + SO(3)`)** | `cantilever_shell_mma108.npz` | **`84.341`** (`-14.8%`) | **`4.109`** | `5.00%` | `0.56%` | Fixed `Frac = 0.30` |
-| **Columnar Truss (`MMA + SO(3)`)** | `cantilever_truss_mma108.npz` | **`22.664`** (`-27.2%`) | **`1.104`** | `5.00%` | `0.40%` | **`79.2%`** (`med = 0.700`) |
-| **Continuous-Angle (`MMA + SO(3)`, `N=32^3`)** | `cantilever_continuous_mma108.npz` | **`21.176`** (`-32.0%`) | **`1.032`** | `5.00%` | `0.52%` | **`78.7%`** (`71.6% Col + 28.4% Lam`) |
-| *Legacy `v5fine` (`AL`, `beta = 4.0`, `/4` norm)* | `cantilever_*_fig5v5fine.npz` | `f0=35.95 / sh=98.99 / tr=31.13` | `2.753 / 0.866` | `4.96% / 4.85%` | `7.9% / 8.4%` | `61.2%` |
+| **清晰实心 SIMP（`MMA`, `beta = 25`）** | （`f0` 存于 `mma108.npz`） | **`20.524`**（`-42.9%`） | `1.000` | `5.00%` | `0.45%` | 实心各向同性 |
+| **柱状 Shell（`MMA + SO(3)`）** | `cantilever_shell_mma108.npz` | **`84.341`**（`-14.8%`） | **`4.109`** | `5.00%` | `0.56%` | 固定 `Frac = 0.30` |
+| **柱状 Truss（`MMA + SO(3)`）** | `cantilever_truss_mma108.npz` | **`22.664`**（`-27.2%`） | **`1.104`** | `5.00%` | `0.40%` | **`79.2%`**（中位数 `0.700`） |
+| **连续角 Spinodoid（`MMA + SO(3)`, `N=32^3`）** | `cantilever_continuous_mma108.npz` | **`21.176`**（`-32.0%`） | **`1.032`** | `5.00%` | `0.52%` | **`78.7%`**（`71.6% Col + 28.4% Lam`） |
+| *旧版 `v5fine`（`AL`, `beta = 4.0`, `/4` 归一）* | `cantilever_*_fig5v5fine.npz` | `f0=35.95 / sh=98.99 / tr=31.13` | `2.753 / 0.866` | `4.96% / 4.85%` | `7.9% / 8.4%` | `61.2%` |
 
-![108x36x36 MMA+SO(3) Gallery and Nematic Streamlines](docs/images/fig5_mma108_gallery.png)
+![108x36x36 MMA+SO(3) 微结构、流线与连续角四联展示图](docs/images/fig5_mma108_gallery.png)
 
-![108x36x36 Fig. 5 Truss 1-Bit DLP/SLA Print Slices](docs/images/fig5_mma108_slices.png)
+![108x36x36 Fig. 5 Truss 1-Bit DLP/SLA 打印切片预览](docs/images/fig5_mma108_slices.png)
 
 ---
 
-### Paper-Resolution Run (180x30x60 Half-Domain, 324,000 Elements)
+### 论文级分辨率算例（180x30x60 半域，324,000 单元）
 
-Half-domain `180x30x60` (effective full `180x60x60`, 0.8 mm elements,
-**324,000 half-domain elements / 1.01M DOFs**, `rmin = 5` elements), including
-the first **324,000-element continuous-angle spinodoid** optimization:
+半域 `180x30x60`（等效全域 `180x60x60`，单单元 0.8 mm，**324,000 半域单元 / 101 万自由度**，滤波半径 `rmin = 5` 单元），并首次完成了 **324,000 单元规模的连续角旋节线超材料拓扑优化**：
 
 ```powershell
 py -3.13 -u -m spinodal_pytopo3d.run_cantilever `
@@ -431,87 +307,65 @@ py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
     --cg-tol 1e-7 --no-baseline --tag _mma180
 ```
 
-| `180x30x60` Paper-Res Run (Normalized `F_half = -0.5`) | Saved Field | Compliance `f` (`vs Legacy`) | `f/f0` | `vol` | `M_nd` | `Frac>=0.65` / Morphology |
+| `180x30x60` 论文级算例（统一归一化 `F_half = -0.5`） | 保存场文件 | 柔度 `f`（对比旧版） | `f/f0` | `vol` | `M_nd` | `Frac>=0.65` / 构型分布 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Crisp Solid SIMP (`MMA`, `beta = 25`)** | (`f0` in `mma180.npz`) | **`12.548`** (`-38.7%`) | `1.000` | `4.99%` | `0.81%` | Solid isotropic |
-| **Columnar Shell (`MMA + SO(3)`)** | `cantilever_shell_mma180.npz` | **`55.360`** (`-57.6%` AL / `-30.2%` SI) | **`4.412`** | **`5.00%`** | **`1.08%`** | Fixed `Frac = 0.30` (stall cured) |
-| **Columnar Truss (`MMA + SO(3)`)** | `cantilever_truss_mma180.npz` | **`14.041`** (`-20.1%` v6 / `-35.3%` v7) | **`1.119`** | **`5.02%`** | **`1.74%`** | **`90.8%`** (`med = 0.699`) |
-| **Continuous-Angle (`MMA + SO(3)`, `N=32^3`)** | `cantilever_continuous_mma180.npz` | **`13.183`** (`-25.0%` v6 / **`-6.11%`** vs Col) | **`1.051`** | **`5.02%`** | **`1.77%`** | **`91.4%`** (`76.3% Col + 23.7% Lam`) |
-| *Legacy `v6paper` Shell (`AL`, `beta = 4.0`, `/4`)* | `cantilever_shell_fig5v6paper.npz` | `130.450` | `6.376` | `2.67%` (stall) | `8.22%` | Fixed `Frac = 0.30` |
-| *Legacy `v6si` Shell (`SI`, `beta = 4.0`, `/4`)* | `cantilever_shell_fig5v6si.npz` | `79.296` | `3.986` | `3.92%` (stall) | `6.91%` | Fixed `Frac = 0.30` |
-| *Legacy `v6paper` Truss (`AL`, `beta = 4.0`, `/4`)* | `cantilever_truss_fig5v6paper.npz` | `17.569` | `0.859` | `5.18%` (+drift) | `8.38%` | `53.8%` (solid-masked) |
-| *Legacy `v7seed` Truss (`AL + seed`, `beta = 4.0`, `/4`)* | `cantilever_truss_fig5v7seed.npz` | `21.714` | `1.061` | `4.32%` (starved) | `7.92%` | `56.7%` (solid-masked) |
+| **清晰实心 SIMP（`MMA`, `beta = 25`）** | （`f0` 存于 `mma180.npz`） | **`12.548`**（`-38.7%`） | `1.000` | `4.99%` | `0.81%` | 实心各向同性 |
+| **柱状 Shell（`MMA + SO(3)`）** | `cantilever_shell_mma180.npz` | **`55.360`**（`-57.6%` AL / `-30.2%` SI） | **`4.412`** | **`5.00%`** | **`1.08%`** | 固定 `Frac = 0.30`（体积停滞已治愈） |
+| **柱状 Truss（`MMA + SO(3)`）** | `cantilever_truss_mma180.npz` | **`14.041`**（`-20.1%` v6 / `-35.3%` v7） | **`1.119`** | **`5.02%`** | **`1.74%`** | **`90.8%`**（中位数 `0.699`） |
+| **连续角 Spinodoid（`MMA + SO(3)`, `N=32^3`）** | `cantilever_continuous_mma180.npz` | **`13.183`**（`-25.0%` v6 / **`-6.11%`** vs Col） | **`1.051`** | **`5.02%`** | **`1.77%`** | **`91.4%`**（`76.3% Col + 23.7% Lam`） |
+| *旧版 `v6paper` Shell（`AL`, `beta = 4.0`, `/4`）* | `cantilever_shell_fig5v6paper.npz` | `130.450` | `6.376` | `2.67%`（停滞） | `8.22%` | 固定 `Frac = 0.30` |
+| *旧版 `v6si` Shell（`SI`, `beta = 4.0`, `/4`）* | `cantilever_shell_fig5v6si.npz` | `79.296` | `3.986` | `3.92%`（停滞） | `6.91%` | 固定 `Frac = 0.30` |
+| *旧版 `v6paper` Truss（`AL`, `beta = 4.0`, `/4`）* | `cantilever_truss_fig5v6paper.npz` | `17.569` | `0.859` | `5.18%`（超体积） | `8.38%` | `53.8%`（实体掩膜） |
+| *旧版 `v7seed` Truss（`AL + seed`, `beta = 4.0`, `/4`）* | `cantilever_truss_fig5v7seed.npz` | `21.714` | `1.061` | `4.32%`（欠体积） | `7.92%` | `56.7%`（实体掩膜） |
 
-![180x60x60 Paper-Resolution Gallery (324,000 Half-Domain Elements)](docs/images/fig5_mma180_gallery.png)
+![180x60x60 论文级分辨率（324,000 半域单元）四联展示图](docs/images/fig5_mma180_gallery.png)
 
 ---
 
-### Connectivity & Cleanliness (6-Connectivity Floater Audit)
+### 连通性与碎渣审计（6-连通分析）
 
-Spinodal microstructures remain percolation-connected above `rho ~ 0.25`
-(`rho in [0.3, 0.7]`). Using `C^1` variance-normalized smoothstep GRF blending,
-6-connectivity voxel decluttering (`--declutter`), boundary closure, and
-`extract_largest()`, every exported STL is a single clean connected manifold
-with **0.00% floating debris**:
+旋节线微结构在相对密度高于渗流阈值 `rho ~ 0.25` 时天然保持空间自连通（设计区间 `rho in [0.3, 0.7]`）。结合 `C^1` 方差归一化平滑混合、6-连通体素去碎渣（`--declutter`）、外边界闭合与 `extract_largest()`，导出的全部增材制造 STL 均为 **0.00% 悬空碎渣**的单连通流形：
 
-| Recomputed Design (`mirrored` Full Grid) | Embed Settings (`spc`, `m`) | Raw Solid Voxels | Raw 6-Conn Floaters | Post-`--declutter` Floaters | Final Surface Triangles |
+| 重算设计（镜像后全域尺寸） | 嵌入参数（`spc`, `m`） | 原始实体体素数 | 原始 6-连通碎渣占比 | `--declutter` 后碎渣 | 最终表面三角面片数 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `72x24x24` **Columnar Truss** | `spc=4`, `m=1.2` | `132,978` | **`0.09%`** (`124` vox) | **`0.00%`** | `465,974` |
-| `72x24x24` **Continuous-Angle GRF** | `spc=4`, `m=1.2` | `149,813` | **`0.04%`** (`64` vox) | **`0.00%`** | `411,458` |
-| `108x36x36` **Columnar Truss** | `spc=3`, `m=1.0` | `189,089` | **`0.06%`** (`117` vox) | **`0.00%`** | `672,578` |
-| `180x60x60` **Columnar Truss** | `spc=2`, `m=0.65` | `257,815` | **`0.14%`** (`364` vox) | **`0.00%`** | `884,862` |
-| `72 / 108 / 180` **Shell (`Frac = 0.3`)** | `spc=4 / 3 / 2` | `134k / 191k / 259k` | `4.9% / 8.0% / 11.3%`* | **`0.00%`** | `762k / 1.14M / 1.47M` |
+| `72x24x24` **柱状 Truss** | `spc=4`, `m=1.2` | `132,978` | **`0.09%`**（`124` 体素） | **`0.00%`** | `465,974` |
+| `72x24x24` **连续角 GRF** | `spc=4`, `m=1.2` | `149,813` | **`0.04%`**（`64` 体素） | **`0.00%`** | `411,458` |
+| `108x36x36` **柱状 Truss** | `spc=3`, `m=1.0` | `189,089` | **`0.06%`**（`117` 体素） | **`0.00%`** | `672,578` |
+| `180x60x60` **柱状 Truss** | `spc=2`, `m=0.65` | `257,815` | **`0.14%`**（`364` 体素） | **`0.00%`** | `884,862` |
+| `72 / 108 / 180` **Shell（`Frac = 0.3`）** | `spc=4 / 3 / 2` | `134k / 191k / 259k` | `4.9% / 8.0% / 11.3%`* | **`0.00%`** | `762k / 1.14M / 1.47M` |
 
-*\*Thin low-density (`Frac = 0.3`) shell walls sampled at preview resolution
-`spc = 2..4` produce sub-voxel pinch specks prior to decluttering; increasing
-`--samples-per-cell 8` for final fabrication STL export resolves every thin
-ligament cleanly, and `--declutter` removes 100% of disconnected islands.*
+*\*低密度薄壁 Shell（`Frac = 0.3`）在快速预览采样率 `spc = 2..4` 下易出现亚体素截断孤点；用于最终制造导出 STL 时提高至 `--samples-per-cell 8` 即可完整分辨细韧带，同时 `--declutter` 会清除 100% 孤立碎屑。*
 
-![High-resolution decluttered single-manifold spinodal truss](spinodal_pytopo3d/results/truss64_g12.png)
+![高分辨率去碎渣单连通旋节线桁架渲染图](spinodal_pytopo3d/results/truss64_g12.png)
 
 ---
 
-### Verification History & Legacy AL Archive (v3-v7)
+### 历史物理纠错日志与旧版 AL 归档（v3-v7）
 
 <details>
-<summary><strong>Click to expand historical physics-bug verification log and archived legacy AL (<code>v3</code>–<code>v7</code>, <code>beta = 4.0</code>) renders</strong></summary>
+<summary><strong>点击展开历史隐蔽 Bug 排查记录及旧版 AL（<code>v3</code>–<code>v7</code>，<code>beta = 4.0</code>）归档索引</strong></summary>
 
-1. **Bond/Voigt rotation (2026-06-10)**: Fixed three shear-row entries missing
-   a factor of 2 and an effective `U^T` transpose inherited from released
-   `TO_Spinodal` code; gated against an independent 4th-order `np.einsum`
-   tensor rotation in `_rot_check.py`.
-2. **Element/edof node ordering (2026-06-10)**: PyTopo3D's `lk_H8` uses x-first
-   local node ordering while `build_edof` wires y-first; fixed via
-   `fea_element.isotropic_unit_KE` and gated by `_bar_check.py`.
-3. **Eq. S4 columnar wave-vector cones (2026-06-11)**: Restricted GRF wave
-   vectors from an equatorial band to exact 30-degree cones around `+-x1`/`+-x2`
-   matching `CH_columnar_xy`; gated by `_micro_check.py`.
-4. **Vectorized mirror-symmetric density filter (2026-06-11)**: Replaced
-   PyTopo3D's >15 GB / `nely != nelz`-buggy `build_filter` with vectorized
-   `fast_filter.build_filter_fast` (`mirror_y0`, `mirror_x0`), gated bit-exact
-   by `_filter_check.py` and `_sym_check.py`.
+1. **Bond/Voigt 坐标旋转矩阵错误（2026-06-10）**：修复了继承自原开源 `TO_Spinodal` 代码中三个剪切行缺失因子 2 以及转置为 `U^T` 的隐蔽错误；已由独立四阶张量 `np.einsum` 旋转自测 `_rot_check.py` 永久把关。
+2. **H8 单元与自由度节点顺序错配（2026-06-10）**：PyTopo3D 的 `lk_H8` 采用 x-优先局域节点编号，而 `build_edof` 采用 y-优先编号；已统一切换为 `fea_element.isotropic_unit_KE` 并由组装杆件解析解门禁 `_bar_check.py` 验证。
+3. **Eq. S4 柱状波矢采样圆锥修正（2026-06-11）**：将 GRF 波矢采样从赤道带收紧为围绕 `+-x1`/`+-x2` 的精确 30 度圆锥，与 `CH_columnar_xy` 均匀化数据严格匹配，由 `_micro_check.py` 验证。
+4. **向量化镜像对称密度滤波器（2026-06-11）**：替换原 PyTopo3D 中在 324k 网格消耗 >15 GB 内存且在 `nely != nelz` 时静默漏邻居的 `build_filter`，改用向量化 `fast_filter.build_filter_fast`（支持 `mirror_y0`, `mirror_x0`），由 `_filter_check.py` 与 `_sym_check.py` 验证比特级精确。
 
-All archived legacy AL `.npz` fields (`cantilever_*_fig5v3.npz`, `v4r`,
-`v5fine`, `v6paper`, `v7seed`, `v6si`) and renders (`fig5a_shell_v3.png`,
-`fig5d_truss_v3.png`, `fig5d_truss_v5.png`, `fig5d_truss_v6paper_m15.png`,
-etc.) remain preserved in [`spinodal_pytopo3d/results/`](spinodal_pytopo3d/results/)
-for full reproducibility and direct comparison against the current MMA+`SO(3)`
-recomputation above.
+全部历史 AL 归档场文件（`cantilever_*_fig5v3.npz`, `v4r`, `v5fine`, `v6paper`, `v7seed`, `v6si`）与历史渲染图仍完整保留在 [`spinodal_pytopo3d/results/`](spinodal_pytopo3d/results/) 中，便于溯源复现并与上文当前版本 MMA+`SO(3)` 重算结果直接比对。
 
 </details>
 
 ---
 
-## Setup
+## 环境配置与 GPU 加速
 
-From the repository root:
+在仓库根目录执行：
 
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Optional GPU solve (NVIDIA CUDA 12, recommended for `>= 72`-element meshes):
+可选 GPU 求解加速（NVIDIA CUDA 12，推荐用于 `>= 72` 级三维网格）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install cupy-cuda12x `
@@ -519,15 +373,11 @@ Optional GPU solve (NVIDIA CUDA 12, recommended for `>= 72`-element meshes):
   nvidia-cuda-nvrtc-cu12 nvidia-nvjitlink-cu12 nvidia-cufft-cu12 nvidia-curand-cu12
 ```
 
-Add `--use-gpu` to offload the reduced linear solve to **exact FP64
-sync-amortized CuPy Jacobi-PCG** (`_cg_gpu_fp64`, `check_every=25`, warm-started
-across iterations; ~2x faster than `cupyx.cg` and ~7x faster than multi-core
-`PyPardiso` on large 3D meshes). Use `--cg-tol 1e-7` on 1M-DOF meshes and
-`--angle-subiters` to tune periodic orientation sub-iterations.
+添加 `--use-gpu` 即可将缩减刚度方程组卸载至 **精确 FP64 同步摊销 CuPy Jacobi-PCG**（`_cg_gpu_fp64`，`check_every=25`，支持跨迭代热启动；在大规模三维网格上较 `cupyx.cg` 快约 2 倍，较多核 `PyPardiso` 快约 7 倍）。百万自由度算例建议搭配 `--cg-tol 1e-7`，并可通过 `--angle-subiters` 调整周期性取向子迭代次数。
 
-## Run
+## 运行命令示例
 
-Single-class Fig. 5 cantilever (`MMA + SO(3)` + unbiased isotropic seeding):
+单类 Fig. 5 悬臂梁（`MMA + SO(3)` + 无偏各向同性主应力初值）：
 
 ```powershell
 py -3.13 -u -m spinodal_pytopo3d.run_cantilever `
@@ -536,93 +386,91 @@ py -3.13 -u -m spinodal_pytopo3d.run_cantilever `
     --symmetry half-y --use-gpu --tag _mma72half
 ```
 
-Single-class 3D MBB beam (quarter-symmetry `48x8x16` -> full `96x16x16`):
+单类三维 MBB 梁（四分之一对称 `48x8x16` -> 等效全域 `96x16x16`）：
 
 ```powershell
 py -3.13 -u -m spinodal_pytopo3d.run_mbb `
     --nelx 48 --nely 8 --nelz 16 --volfrac 0.08 --maxiter 300 --case both
 ```
 
-Continuous-angle spinodoid multiscale TopOpt (`--problem {cantilever,mbb,bend_torsion}`,
-supports `--fig5`, `--use-gpu`, `--cg-tol`, `--compare`, `--save-stl`, `--slice-dir`):
+连续角 Spinodoid 多尺度拓扑优化（支持 `--problem {cantilever,mbb,bend_torsion}`、`--fig5`、`--use-gpu`、`--cg-tol`、`--compare`、`--save-stl`、`--slice-dir`）：
 
 ```powershell
-# Fig. 5 continuous-angle cantilever (half-domain 108x18x36 -> 108x36x36)
+# Fig. 5 连续角悬臂梁（半域 108x18x36 -> 全域 108x36x36）
 py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
     --problem cantilever --nelx 108 --nely 18 --nelz 36 --volfrac 0.05 `
     --maxiter 240 --load tip --symmetry half-y --fig5 --use-gpu --tag _mma108
 
-# Quick multi-morphology cantilever with built-in fixed-class comparison
+# 快速连续角悬臂梁算例（内置固定单类自动对比）
 py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
     --problem cantilever --nelx 36 --nely 8 --nelz 16 --volfrac 0.10 `
     --maxiter 180 --load tip --symmetry half-y --compare
 ```
 
-## Post-Processing
+## 后处理与制造导出
 
 ```powershell
-# Standalone VTK / VTI / STL export (add --mirror-y for half-domain fields)
+# 导出独立 VTK / VTI / STL（半域场请加上 --mirror-y）
 py -3.13 -m spinodal_pytopo3d.export `
     spinodal_pytopo3d/results/cantilever_truss_mma108.npz --mirror-y --vtk --vti
 
-# Embedded single-class microstructure render + decluttered watertight STL
+# 单类微结构无缝嵌入渲染 + 去碎渣水密 STL 导出
 py -3.13 -m spinodal_pytopo3d.render_spinodal `
     spinodal_pytopo3d/results/cantilever_truss_mma108.npz --mirror-y `
     --m 1.0 --samples-per-cell 6 --n-waves 120 --declutter --presentation --save-stl
 
-# Stiff-axis nematic streamlines (exact SO(3) mirroring via --mirror-y / --mirror-x)
+# 主刚度轴向列相流线渲染（通过 --mirror-y / --mirror-x 精确 SO(3) 镜像）
 py -3.13 -m spinodal_pytopo3d.render_streamlines `
     spinodal_pytopo3d/results/cantilever_truss_mma108.npz --mirror-y
 
-# 1-bit DLP/SLA print-slice stack
+# 1-bit DLP/SLA 逐层打印切片栈生成
 py -3.13 -m spinodal_pytopo3d.slice_print `
     spinodal_pytopo3d/results/cantilever_truss_mma108.npz --mirror-y `
     --gamma 6 --element-mm 2 --sample 6
 ```
 
-Manufacturing convention: `Frac` is the spinodal **solid** fraction, so the GRF
-level set uses `phi <= sqrt(2) * erfinv(2 * Frac - 1)` (`phi - cut <= 0`).
+制造实体约定：`Frac` 表示旋节线**实体体积分数**，对应的 GRF 水平集阈值定义为 `phi <= sqrt(2) * erfinv(2 * Frac - 1)`（即 `phi - cut <= 0` 为实体）。
 
-## Modules
+## 代码模块与预计算材料资产
 
-| File | Role |
+| 文件 | 核心功能 |
 | --- | --- |
-| `fea_element.py` | H8 B-matrix, isotropic `isotropic_unit_KE`, and anisotropic per-element stiffness |
-| `spinodal_material.py` | `D^H(Frac)` polynomial, Voigt/Bond rotation, Lie-algebra `so(3)` / Rodrigues ops, principal-stress frames |
-| `interpolation.py` | Macro SIMP + Heaviside projection |
-| `spinodal_fea.py` | Single-class `np.bincount` assembly, `PyPardiso`/SciPy CPU & FP64 sync-amortized GPU Jacobi-PCG (`_cg_gpu_fp64`), sensitivities, isotropic principal-frame seeding |
-| `mma.py` | Svanberg primal-dual interior-point `MMASolver` for general multi-constraint optimization |
-| `optimizer.py` | `ALGradientUpdater`, `SIGradientUpdater`, coupled `OC+SO(3)`, `MMA+SO(3)`, and `RiemannianSO3Updater` |
-| `fast_filter.py` | Vectorized density-filter builder with exact `mirror_y0` / `mirror_x0` symmetry |
-| `simp_baseline.py` | Standalone solid-isotropic SIMP/OC baseline (using exact y-first `isotropic_unit_KE`) |
-| `run_cantilever.py` | Single-class cantilever driver (`--fig5`, `--optimizer {al,si,oc,mma}`, `--so3`, `--symmetry half-y`, `--use-gpu`, `--cg-tol`, `--angle-subiters`) |
-| `run_mbb.py` | Quarter/half/full 3D spinodal MBB beam driver (`MMA+SO(3)` default) |
-| `spinodoid_rve.py` | Parametric continuous-angle GRF spinodoid unit-cell generator (periodic IFFT & rotated) + PyVista 3D render |
-| `homogenization.py` | 3D PBC asymptotic homogenization solver (`direct` PyPardiso & `rfftn`-preconditioned `fft_pcg`) |
-| `surrogate.py` | Checkpointed parallel 3D PBC database sampler (`S3` augmented) + strictly-SPD `S3`-equivariant MLP with chunked forward-mode BLAS Jacobian |
-| `continuous_fea.py` | Continuous-`(rho, theta1..3, U)` single/multi-loadcase FEA (`np.bincount` + FP64 GPU PCG), MMA+`SO(3)` optimizer, seamless continuous-`theta` GRF embedding, binary STL & 1-bit slice export |
-| `run_continuous_spinodoid.py` | CLI driver for continuous-angle multiscale cantilever (`--fig5`), 3D MBB, and multi-loadcase bending+torsion benchmarks |
-| `render_spinodal.py` | Seamless `C^1` variance-normalized GRF microstructure rendering, `SO(3)` mirroring, decluttering & STL export |
-| `render_streamlines.py` | Nematic-smoothed bidirectional RK4 stiff-axis streamline rendering (`--mirror-y`, `--mirror-x`) |
-| `slice_print.py` | Layer-wise 1-bit binary slice generation (`--mirror-y`) |
-| `export.py` | VTK / VTI / STL standalone export (`--mirror-y`) |
-| `visualize.py` | Quick matplotlib diagnostics for saved `.npz` fields |
+| `fea_element.py` | H8 单元 B 矩阵、y-优先各向同性 `isotropic_unit_KE` 与各向异性单元刚度矩阵 |
+| `spinodal_material.py` | `D^H(Frac)` 多项式模型、Voigt/Bond 旋转、李代数 `so(3)` / Rodrigues 算子与主应力坐标系 |
+| `interpolation.py` | 宏观 SIMP 惩罚与 Heaviside 投影 |
+| `spinodal_fea.py` | 单类 `np.bincount` 稀疏装配、`PyPardiso`/SciPy CPU 与 FP64 同步摊销 GPU Jacobi-PCG（`_cg_gpu_fp64`）、灵敏度与无偏主应力初值 |
+| `mma.py` | Svanberg 原对偶内点法 `MMASolver`（通用多约束拓扑优化） |
+| `optimizer.py` | `ALGradientUpdater`、`SIGradientUpdater`、耦合 `OC+SO(3)`、`MMA+SO(3)` 与 `RiemannianSO3Updater` |
+| `fast_filter.py` | 支持 `mirror_y0` / `mirror_x0` 精确镜像对称的向量化密度滤波器 |
+| `simp_baseline.py` | 独立实心各向同性 SIMP/OC 基准求解器（统一采用精确 y-优先 `isotropic_unit_KE`） |
+| `run_cantilever.py` | 单类悬臂梁主驱动（`--fig5`、`--optimizer {al,si,oc,mma}`、`--so3`、`--symmetry half-y`、`--use-gpu`、`--cg-tol`、`--angle-subiters`） |
+| `run_mbb.py` | 四分之一/二分之一/全域三维旋节线 MBB 梁驱动（默认 `MMA+SO(3)`） |
+| `spinodoid_rve.py` | 参数化连续角 GRF 旋节线单胞生成器（周期 IFFT 与任意旋转）+ PyVista 三维渲染 |
+| `homogenization.py` | 3D PBC 渐近均匀化求解器（`direct` PyPardiso 与 `rfftn` 预处理 `fft_pcg`） |
+| `surrogate.py` | 断点续算并行 3D PBC 数据库采样器（`S3` 增强）+ 严格 SPD 的 `S3` 等变 MLP（含分块前向模式 BLAS 雅可比） |
+| `continuous_fea.py` | 连续变量 `(rho, theta1..3, U)` 单/多工况 FEA（`np.bincount` + FP64 GPU PCG）、MMA+`SO(3)` 优化、无缝连续角 GRF 嵌入、二进制 STL 与 1-bit 切片导出 |
+| `run_continuous_spinodoid.py` | 连续角多尺度悬臂梁（`--fig5`）、三维 MBB 与多工况弯曲+扭转基准算例命令行驱动 |
+| `render_spinodal.py` | `C^1` 方差归一化 GRF 微结构无缝渲染、`SO(3)` 镜像、去碎渣与 STL 导出 |
+| `render_streamlines.py` | 向列相平滑双向 RK4 主刚度轴流线渲染（`--mirror-y`, `--mirror-x`） |
+| `slice_print.py` | 逐层 1-bit 二值打印切片生成（`--mirror-y`） |
+| `export.py` | VTK / VTI / STL 独立导出工具（`--mirror-y`） |
+| `visualize.py` | `.npz` 场文件快速 matplotlib 诊断绘图 |
 
-Precomputed material assets in `materials/`:
+`materials/` 目录中的预计算材料资产：
 
-| File | Contents |
+| 文件 | 内容说明 |
 | --- | --- |
-| `coefficients_3d.mat` | Original 4-class spinodal polynomial coefficients (Senhora 2022) |
-| `spinodoid_db_n32.npz` | `N=32^3` multi-realization (`k=5.5`) 3D PBC dataset (715 `S3` train + 24 unseen test) |
-| `spinodoid_db_n24.npz` | `N=24^3` 3D PBC dataset (730 `S3` train + 24 unseen test) |
-| `spinodoid_surrogate.npz` | Default pretrained strictly-SPD `S3`-equivariant MLP (`N=32^3`, `(40, 40)`, test `R^2=0.9972`) |
-| `spinodoid_surrogate_n32.npz` | Explicit copy of the `N=32^3` `(40, 40)` surrogate weights |
-| `spinodoid_surrogate_n24.npz` | Snapshot of the earlier `N=24^3` `(32, 32)` surrogate weights for comparison |
+| `coefficients_3d.mat` | 原文献 4 类旋节线多项式拟合系数（Senhora 2022） |
+| `spinodoid_db_n32.npz` | `N=32^3` 多实现（`k=5.5`）3D PBC 均匀化数据集（715 `S3` 训练集 + 24 独立测试集） |
+| `spinodoid_db_n24.npz` | `N=24^3` 3D PBC 均匀化数据集（730 `S3` 训练集 + 24 独立测试集） |
+| `spinodoid_surrogate.npz` | 默认预训练严格 SPD `S3` 等变 MLP 权重（`N=32^3`, `(40, 40)`, 测试 `R^2=0.9972`） |
+| `spinodoid_surrogate_n32.npz` | `N=32^3` `(40, 40)` 代理模型权重显式归档副本 |
+| `spinodoid_surrogate_n24.npz` | 早期 `N=24^3` `(32, 32)` 代理模型权重对照快照 |
 
-## Self-Tests
+## 自测门禁（全部 13 项）
 
 ```powershell
-# Core FEA, rotation, filter, symmetry & single-class optimizer gates
+# 核心有限元、旋转矩阵、滤波、对称性与单类优化器门禁
 py -3.13 spinodal_pytopo3d\fea_element.py
 py -3.13 spinodal_pytopo3d\spinodal_material.py
 py -3.13 -m spinodal_pytopo3d._fd_check
@@ -634,15 +482,10 @@ py -3.13 -m spinodal_pytopo3d._sym_check
 py -3.13 -m spinodal_pytopo3d._so3_check
 py -3.13 -m spinodal_pytopo3d._mma_check
 
-# Continuous-angle spinodoid RVE, homogenization, surrogate & multiscale FEA gates
+# 连续角单胞、3D PBC 均匀化、代理模型与连续多尺度 FEA 门禁
 py -3.13 -m spinodal_pytopo3d._homo_check
 py -3.13 -m spinodal_pytopo3d._surrogate_check
 py -3.13 -m spinodal_pytopo3d._continuous_check
 ```
 
-All 13 suites validate H8 element equivalence, Voigt/Bond 4th-order tensor
-rotation, assembled bar compliance, bit-exact mirror-symmetric filtering,
-half/quarter-domain symmetry, gimbal-lock-free `so(3)` derivatives, Svanberg
-MMA KKT convergence, 5-gate 3D PBC homogenization, SPD + `S3`-equivariant 4D
-surrogate Jacobians, single/multi-loadcase 6-field continuous FEA
-sensitivities, and continuous GRF solid-volume conservation.
+全部 13 套自测脚本覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理雅可比、单/多工况 6 场连续 FEA 灵敏度以及连续角 GRF 实体体积守恒验证。
