@@ -265,6 +265,26 @@ class MMASolver:
         self.low = None
         self.upp = None
 
+    def state_dict(self) -> dict:
+        """Serialize internal MMA history for exact checkpoint/resume."""
+        return {
+            "iter": int(self.iter),
+            "xold1": None if self.xold1 is None else self.xold1.copy(),
+            "xold2": None if self.xold2 is None else self.xold2.copy(),
+            "low": None if self.low is None else self.low.copy(),
+            "upp": None if self.upp is None else self.upp.copy(),
+            "last_lam": None if self.last_lam is None else self.last_lam.copy(),
+        }
+
+    def load_state_dict(self, state: dict):
+        """Restore internal MMA history saved by `state_dict()`."""
+        self.iter = int(state["iter"])
+        self.xold1 = None if state.get("xold1") is None else np.asarray(state["xold1"], dtype=float).copy()
+        self.xold2 = None if state.get("xold2") is None else np.asarray(state["xold2"], dtype=float).copy()
+        self.low = None if state.get("low") is None else np.asarray(state["low"], dtype=float).copy()
+        self.upp = None if state.get("upp") is None else np.asarray(state["upp"], dtype=float).copy()
+        self.last_lam = None if state.get("last_lam") is None else np.asarray(state["last_lam"], dtype=float).copy()
+
     def update(
         self,
         xval: np.ndarray,

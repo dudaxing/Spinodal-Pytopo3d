@@ -28,6 +28,7 @@ flowchart LR
   - [3. N=32^3 数据库与严格 SPD 的 S3 等变代理模型](#3-n323-数据库与严格-spd-的-s3-等变代理模型)
   - [4. 连续角三维多尺度基准算例](#4-连续角三维多尺度基准算例)
 - [优化器、物理修正与后处理升级](#优化器物理修正与后处理升级)
+- [v2.0 架构与工程能力升级（全 GPU 管线、宏微闭环、多物理场与 DFAM）](#v20-架构与工程能力升级全-gpu-管线宏微闭环多物理场与-dfam)
 - [Adv. Mater. 2022 Fig. 5 算例重算与对比](#adv-mater-2022-fig-5-算例重算与对比)
   - [跨分辨率结果总览与物理解析](#跨分辨率结果总览与物理解析)
   - [半域对称性验证（72x24x24 vs 72x12x24）](#半域对称性验证72x24x24-vs-72x12x24)
@@ -39,7 +40,7 @@ flowchart LR
 - [运行命令示例](#运行命令示例)
 - [后处理与制造导出](#后处理与制造导出)
 - [代码模块与预计算材料资产](#代码模块与预计算材料资产)
-- [自测门禁（全部 13 项）](#自测门禁全部-13-项)
+- [自测门禁（13 项基础 + 3 项升级门禁 / pytest）](#自测门禁13-项基础--3-项升级门禁--pytest)
 
 ---
 
@@ -187,6 +188,70 @@ py -3.13 -m spinodal_pytopo3d.run_continuous_spinodoid `
 ![单类三维 MBB 桁架 MMA+SO(3) 等轴视图](docs/images/mma_mbb_truss_iso.png)
 
 ![单类三维 MBB 主刚度轴向列相流线](docs/images/mma_mbb_streamlines.png)
+
+---
+
+## v2.0 架构与工程能力升级（全 GPU 管线、宏微闭环、多物理场与 DFAM）
+
+在连续角 Spinodoid 与 Fig. 5 MMA+`SO(3)` 框架之上，v2.0 完成了面向大规模 GPU 计算、跨尺度精度闭环、工程多物理场与增材制造落地的三阶段系统级升级（在 NVIDIA L4 24 GB GPU 上完成全部 **16/16 项门禁** 与实测验证）：
+
+### 1. GPU 求解器、全显存驻留管线与原子断点续算（Step 1–2）
+
+- **3×3 节点块 Jacobi（Block-Jacobi）预条件与融合 CUDA 核**（[`spinodal_fea.py`](spinodal_pytopo3d/spinodal_fea.py)）：使用零拷贝单次发射核函数 `_k_apply_b3_direct` 与融合 CG 更新核函数（`--gpu-precond block_jacobi|jacobi`），并修复多工况 GPU 冗余上传与热启动串扰（`_solve_multi_free_gpu`）。
+- **全 GPU 驻留装配/灵敏度与 GPU 代理推理**（[`spinodal_fea.py`](spinodal_pytopo3d/spinodal_fea.py)、[`continuous_fea.py`](spinodal_pytopo3d/continuous_fea.py)、[`surrogate.py`](spinodal_pytopo3d/surrogate.py)）：单元刚度 `D_all @ Mmat`、CSR `scatter_add` 装配、单元应变能灵敏度及 `SpinodoidSurrogate.predict_gpu()` 全部在显存中完成。
+- **GPU 3D PBC FFT-PCG 均匀化 & 批量 GPU GRF 嵌入**（[`homogenization.py`](spinodal_pytopo3d/homogenization.py)、[`continuous_fea.py`](spinodal_pytopo3d/continuous_fea.py)、[`render_spinodal.py`](spinodal_pytopo3d/render_spinodal.py)）：新增 `solver="fft_pcg_gpu"`，并修复连续角 GRF 混合分支缺失 `sqrt(2)` 方差归一化因子的隐蔽 Bug，使嵌入实体体积精度闭环至 `0.1%`。
+- **原子化断点续算**（[`mma.py`](spinodal_pytopo3d/mma.py)、[`optimizer.py`](spinodal_pytopo3d/optimizer.py)）：支持 `--checkpoint-dir` / `--checkpoint-every` / `--resume`，通过临时文件 + `os.replace` 保证中断续算与连续运行 **比特级一致（`0.00e+00`）**。
+- **向列相 `SO(3)` 空间取向平滑正则与黎曼动量**（`--orient-reg` / `--orient-momentum`）：采用符号不变的 $Q$-张量正则显著平滑纤维/孔道轨迹，降低取向粗糙度 `R_ori` 达 `-74.5%` 而几乎不损失刚度。
+- **全尺度微结构无矩阵 27 点 H8 GPU/CPU 闭环校核**（[`verify_microstructure.py`](spinodal_pytopo3d/verify_microstructure.py)）：自定义节点中心 CUDA `RawKernel` 直接在全分辨率嵌入实体网格上验证宏观均匀化柔度 $f_{\text{hom}}$ 与真实微结构柔度 $f_{\text{full}}$。
+
+| NVIDIA L4 GPU 实测加速与精度基准 | 对比结果 | 数值精度 |
+| --- | --- | --- |
+| **3×3 块 Jacobi 预条件**（`72×12×24`, 68.4k DOF） | CG 迭代 `725 → 650`（`-10.3%`） | `rel_c = 1.83e-14` |
+| **全 GPU 驻留 FEA**（`48×8×16`, 2-RHS 连续角） | `941.5 → 506.6 ms/iter`（**`1.86×`**） | `rel_c = 1.72e-13` |
+| **GPU 3D PBC 弹性均匀化**（`N = 32^3`） | CPU `11.82 s` → GPU `2.12 s`（**`5.6×`**） | `max\|diff\| = 2.78e-17` |
+| **GPU 批量连续角 GRF 嵌入**（`24×8×12, spc=5, 192w`） | CPU `3.26 s` → GPU `0.59 s`（**`5.5×`**） | `max\|diff\| = 6.68e-06` |
+| **全尺度微结构无矩阵 GPU 校核**（`144×32×64`, **93.3 万 DOF**） | `1,325` CG iters 仅耗时 **`1.79 s`** | 体积闭合 `0.1000` vs `0.0999` |
+
+![全域连续角 72x24x24 形态、自动主刚度流线与截面总览](docs/images/v2_continuous_72x24x24_overview.png)
+
+![Step 2 向列相 SO(3) 取向正则与无矩阵全尺度微结构闭环验证](docs/images/v2_so3_reg_and_micro_verify.png)
+
+### 2. 通用避障设计域、多物理场耦合与精确伴随应力双约束 MMA（Step 3）
+
+- **通用三维设计域**（[`design_domain.py`](spinodal_pytopo3d/design_domain.py)）：支持 JSON 配置（`--domain-config`）定义长方体/圆柱/球体/体素 `.npy` 障碍空洞（`passive_void`，在滤波层严格零投影且伴随梯度精确一致，杜绝边界渗漏）、被动承载实体（`passive_solid`）及自定义多工况边界。
+- **热-力耦合多尺度优化 & 3D PBC 热均匀化**（[`multiphysics.py`](spinodal_pytopo3d/multiphysics.py)）：支持 CPU/GPU FFT-PCG 标量热传导均匀化（1D 层合板解析误差 `3.77e-15`）、可微正交各向异性热导率模型及 `ThermoMechanicalSpinodoidFEA` 力-热联合多尺度优化。
+- **精确伴随 P-Norm Von Mises 应力双约束 MMA（`m=2`）**（`--max-stress` / `--stress-pnorm` / `--stress-q`）：在 `optimize_continuous` 中同时施加体积约束与松弛 Von Mises 应力 P-norm 上限约束，伴随灵敏度与中心有限差分吻合至 `10^-9 ~ 10^-6`。
+
+![Step 3 圆柱禁布障碍域与绕孔主刚度流线](docs/images/v2_obstacle_domain.png)
+
+![Step 3 热-力耦合多尺度优化与精确伴随应力双约束 MMA](docs/images/v2_multiphysics_and_stress.png)
+
+### 3. DFAM 增材制造审计与连续角逐层流式 1-bit 打印切片（Step 3）
+
+- **DFAM 可打印性三维审计**（[`dfam_audit.py`](spinodal_pytopo3d/dfam_audit.py)）：自动检测 6-连通浮渣比例、封闭残液腔室（6 面外域泛洪）、3D EDT 中轴最小/中位壁厚分布、表面悬垂面占比（`>45°`），并提供保护性外表面实体壳体 CSG（`--skin-cells`）。
+- **连续角统一后处理与流式 1-bit DLP/SLA 切片器**（[`postprocess_continuous.py`](spinodal_pytopo3d/postprocess_continuous.py)）：以 `O(nxpx * nypx)` 内存逐层流式生成连续角二值打印切片（与 3D 体积像素一致率 **`100.000%`**，支持 GPU 与 `--mirror-x/y`）。
+
+![Step 3 流式 1-bit DLP/SLA 原生 1:1 像素打印切片与边界保护壳对比](docs/images/v2_streaming_slices_native.png)
+
+![Step 3 DFAM 增材制造可打印性三维审计](docs/images/v2_dfam_printability_audit.png)
+
+```powershell
+# 1. 带断点续算、3x3 块 Jacobi、向列相 SO(3) 正则、障碍域与应力双约束的连续角优化
+py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
+    --problem cantilever --nelx 36 --nely 8 --nelz 16 --volfrac 0.10 --maxiter 180 `
+    --use-gpu --gpu-precond block_jacobi --orient-reg 0.1 --orient-momentum 0.3 `
+    --checkpoint-dir ckpts --checkpoint-every 20 --resume `
+    --domain-config domain.json --max-stress 0.20
+
+# 2. 全尺度嵌入微结构无矩阵 GPU/CPU 宏微闭环校核
+py -3.13 -m spinodal_pytopo3d.verify_microstructure `
+    spinodal_pytopo3d/results/cantilever_continuous_mma72half.npz --spc 4 --m-wave 1.2
+
+# 3. 连续角统一后处理：DFAM 审计 + 保护壳 STL + 逐层流式 1-bit DLP/SLA 切片
+py -3.13 -m spinodal_pytopo3d.postprocess_continuous `
+    spinodal_pytopo3d/results/cantilever_continuous_mma72half.npz --mirror-y `
+    --dfam-audit --save-stl --slices --sample 8 --skin-cells 0.25 --use-gpu
+```
 
 ---
 
@@ -363,6 +428,8 @@ py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 或使用 pyproject.toml 可编辑安装（含 pytest / 可视化可选依赖）
+.\.venv\Scripts\python.exe -m pip install -e ".[viz,dev]"
 ```
 
 可选 GPU 求解加速（NVIDIA CUDA 12，推荐用于 `>= 72` 级三维网格）：
@@ -451,9 +518,14 @@ py -3.13 -m spinodal_pytopo3d.slice_print `
 | `continuous_fea.py` | 连续变量 `(rho, theta1..3, U)` 单/多工况 FEA（`np.bincount` + FP64 GPU PCG）、MMA+`SO(3)` 优化、无缝连续角 GRF 嵌入、二进制 STL 与 1-bit 切片导出 |
 | `run_continuous_spinodoid.py` | 连续角多尺度悬臂梁（`--fig5`）、三维 MBB 与多工况弯曲+扭转基准算例命令行驱动 |
 | `render_spinodal.py` | `C^1` 方差归一化 GRF 微结构无缝渲染、`SO(3)` 镜像、去碎渣与 STL 导出 |
-| `render_streamlines.py` | 向列相平滑双向 RK4 主刚度轴流线渲染（`--mirror-y`, `--mirror-x`） |
-| `slice_print.py` | 逐层 1-bit 二值打印切片生成（`--mirror-y`） |
-| `export.py` | VTK / VTI / STL 独立导出工具（`--mirror-y`） |
+| `render_streamlines.py` | 向列相平滑双向 RK4 主刚度轴流线渲染（`--mirror-y`, `--mirror-x`, `--axis-mode`） |
+| `slice_print.py` | 逐层 1-bit 二值打印切片生成（`--mirror-y`, `--mirror-x`） |
+| `export.py` | VTK / VTI / STL 独立导出工具（`--mirror-y`, `--mirror-x`，自动导出连续角 `theta1..3` 与构型分类） |
+| `verify_microstructure.py` | 全尺度嵌入微结构无矩阵 27 点 GPU/CPU H8 有限元宏微观闭环校验 |
+| `design_domain.py` | 通用三维设计域与 JSON 配置（圆柱/球体/长方体/体素障碍空洞 `passive_void`、被动实体与自定义多工况边界） |
+| `multiphysics.py` | 3D PBC 标量热传导均匀化（CPU/GPU）、可微热导率模型、热-力耦合多尺度优化与精确伴随 P-norm 应力双约束 MMA（`m=2`） |
+| `dfam_audit.py` | 面向增材制造（DFAM）可打印性审计（封闭残液腔室、EDT 壁厚分布、悬垂面占比与边界保护壳 CSG） |
+| `postprocess_continuous.py` | 连续角统一后处理与逐层流式 1-bit DLP/SLA 切片器（支持 GPU、边界壳、DFAM 审计与 STL 导出） |
 | `visualize.py` | `.npz` 场文件快速 matplotlib 诊断绘图 |
 
 `materials/` 目录中的预计算材料资产：
@@ -467,7 +539,7 @@ py -3.13 -m spinodal_pytopo3d.slice_print `
 | `spinodoid_surrogate_n32.npz` | `N=32^3` `(40, 40)` 代理模型权重显式归档副本 |
 | `spinodoid_surrogate_n24.npz` | 早期 `N=24^3` `(32, 32)` 代理模型权重对照快照 |
 
-## 自测门禁（全部 13 项）
+## 自测门禁（13 项基础 + 3 项升级门禁 / `pytest`）
 
 ```powershell
 # 核心有限元、旋转矩阵、滤波、对称性与单类优化器门禁
@@ -486,6 +558,14 @@ py -3.13 -m spinodal_pytopo3d._mma_check
 py -3.13 -m spinodal_pytopo3d._homo_check
 py -3.13 -m spinodal_pytopo3d._surrogate_check
 py -3.13 -m spinodal_pytopo3d._continuous_check
+
+# Step 1–3 系统升级门禁（GPU 块预条件与断点续算 / 全 GPU 装配与宏微闭环 / 通用域、多物理场、DFAM 与流式切片）
+py -3.13 -m spinodal_pytopo3d._step1_check
+py -3.13 -m spinodal_pytopo3d._step2_check
+py -3.13 -m spinodal_pytopo3d._step3_check
+
+# 或通过 pytest 一键运行全部 16 项门禁
+pytest
 ```
 
-全部 13 套自测脚本覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理雅可比、单/多工况 6 场连续 FEA 灵敏度以及连续角 GRF 实体体积守恒验证。
+全部 16 套自测脚本覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理雅可比、单/多工况 6 场连续 FEA 灵敏度、连续角 GRF 实体体积守恒验证，以及 Step 1–3 新增的 3x3 节点块 Jacobi GPU 求解器、原子断点续算、全 GPU 驻留装配/灵敏度、GPU 3D FFT 均匀化、向列相 `SO(3)` 空间正则与黎曼动量、无矩阵 27 点 H8 微结构闭环校核、通用障碍域、热-力耦合多尺度优化、精确伴随 P-norm 应力双约束 MMA、DFAM 可打印性审计与连续角流式 1-bit 切片一致性验证。

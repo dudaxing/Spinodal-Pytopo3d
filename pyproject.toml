@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spinodal-pytopo3d"
+version = "2.0.0"
+description = "CPU/GPU multiscale spinodal & continuous-angle spinodoid 3D topology optimization, homogenization, multiphysics, and DFAM slicing"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "scikit-image>=0.21",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "cupy-cuda12x>=13.0",
+]
+viz = [
+    "pyvista>=0.43",
+    "trimesh>=4.0",
+    "Pillow>=10.0",
+]
+direct = [
+    "pypardiso>=0.4.6",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["spinodal_pytopo3d*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

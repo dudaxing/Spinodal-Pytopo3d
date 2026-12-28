@@ -291,15 +291,8 @@ def generate_spinodoid_rve(
     return level_set, solid
 
 
-def rve_to_mesh(level_set: np.ndarray, close_caps: bool = True):
-    """Extract a crisp 3D Marching-Cubes PolyData mesh of the unit cell on [0, 1]^3.
-
-    When `close_caps=True`, pads the outer cube boundary with a negative layer
-    so the sliced faces of the unit cell are capped cleanly as solid cross-sections
-    (matching standard metamaterial unit-cell renderings in Kumar 2020 / Senhora 2022).
-    """
-    import pyvista as pv
-
+def rve_to_surface(level_set: np.ndarray, close_caps: bool = True):
+    """Extract Marching-Cubes `(verts, faces)` on [0, 1]^3 without requiring PyVista."""
     N = level_set.shape[0]
     sp = 1.0 / N
     if close_caps:
@@ -309,12 +302,38 @@ def rve_to_mesh(level_set: np.ndarray, close_caps: bool = True):
         fld = level_set
         offset = 0.5 * sp
     verts, faces, _, _ = measure.marching_cubes(fld, level=0.0, spacing=(sp, sp, sp))
-    verts = verts + np.float32(offset)
-    verts = np.clip(verts, 0.0, 1.0)
+    verts = np.clip(verts + np.float32(offset), 0.0, 1.0)
+    return verts.astype(np.float32), faces.astype(np.int64)
+
+
+def rve_to_mesh(level_set: np.ndarray, close_caps: bool = True):
+    """Extract a crisp 3D Marching-Cubes PolyData mesh of the unit cell on [0, 1]^3.
+
+    When `close_caps=True`, pads the outer cube boundary with a negative layer
+    so the sliced faces of the unit cell are capped cleanly as solid cross-sections
+    (matching standard metamaterial unit-cell renderings in Kumar 2020 / Senhora 2022).
+    """
+    import pyvista as pv
+
+    verts, faces = rve_to_surface(level_set, close_caps=close_caps)
     pvf = np.empty((faces.shape[0], 4), dtype=np.int64)
     pvf[:, 0] = 3
     pvf[:, 1:] = faces
-    return pv.PolyData(verts.astype(np.float32), pvf.ravel())
+    return pv.PolyData(verts, pvf.ravel())
+
+
+def export_rve_mesh(level_set: np.ndarray, out_path: str | Path, cell_mm: float = 10.0) -> str:
+    """Export the unit cell isosurface to binary STL or PLY via trimesh (no PyVista needed)."""
+    import trimesh
+
+    verts, faces = rve_to_surface(level_set, close_caps=True)
+    mesh = trimesh.Trimesh(vertices=verts.astype(np.float64) * float(cell_mm),
+                           faces=faces, process=True)
+    trimesh.repair.fix_normals(mesh)
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    mesh.export(str(p))
+    return str(p)
 
 
 def render_unit_cell(
@@ -361,6 +380,8 @@ def main():
     p.add_argument("--thetas", type=float, nargs=3, default=None, metavar=("T1", "T2", "T3"),
                    help="continuous cone half-angles in degrees [0, 90]")
     p.add_argument("--rho", type=float, default=0.5, help="solid relative density in (0,1)")
+    p.add_argument("--angles", type=float, nargs=3, default=None, metavar=("A_DEG", "B_DEG", "G_DEG"),
+                   help="Euler rotation angles in degrees (alpha, beta, gamma); overrides --alpha/--beta/--gamma")
     p.add_argument("--alpha", type=float, default=0.0, help="Euler alpha (rad)")
     p.add_argument("--beta", type=float, default=0.0, help="Euler beta (rad)")
     p.add_argument("--gamma", type=float, default=0.0, help="Euler gamma (rad)")
@@ -368,20 +389,72 @@ def main():
     p.add_argument("--wavenumber", type=float, default=4.5, help="waves per unit cell")
     p.add_argument("--leakage", type=float, default=0.15, help="isotropic connectivity leakage")
     p.add_argument("--non-periodic", action="store_true", help="use continuous-sphere wave vectors")
+    p.add_argument("--homogenize", action="store_true",
+                   help="compute 3D PBC homogenized elasticity tensor C^H and engineering moduli")
+    p.add_argument("--homo-res", type=int, default=24,
+                   help="RVE voxel resolution for --homogenize (default 24)")
+    p.add_argument("--save-stl", action="store_true", help="export unit cell binary STL")
+    p.add_argument("--save-ply", action="store_true", help="export unit cell PLY")
+    p.add_argument("--cell-mm", type=float, default=10.0, help="physical cube size (mm) for STL/PLY")
+    p.add_argument("--no-png", action="store_true", help="skip PyVista PNG rendering")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="spinodoid_unit_cell.png")
     args = p.parse_args()
 
     t1, t2, t3 = resolve_thetas(args.preset, args.thetas)
+    if args.angles is not None:
+        alpha, beta, gamma = (math.radians(float(a)) for a in args.angles)
+    else:
+        alpha, beta, gamma = args.alpha, args.beta, args.gamma
+
+    periodic = not args.non_periodic
+    if args.angles is not None and not args.homogenize and not args.non_periodic:
+        # Nonzero continuous angles render most faithfully with continuous-sphere waves
+        if any(abs(v) > 1e-9 for v in (alpha, beta, gamma)):
+            periodic = False
+
     ls, solid = generate_spinodoid_rve(
-        args.rho, t1, t2, t3, args.alpha, args.beta, args.gamma,
+        args.rho, t1, t2, t3, alpha, beta, gamma,
         resolution=args.res, wavenumber=args.wavenumber,
-        seed=args.seed, leakage=args.leakage, periodic=not args.non_periodic,
+        seed=args.seed, leakage=args.leakage, periodic=periodic,
     )
-    title = (f"rho={args.rho:.2f}, theta=({t1:.0f},{t2:.0f},{t3:.0f})deg, "
-             f"ang=({args.alpha:.2f},{args.beta:.2f},{args.gamma:.2f})")
-    out = render_unit_cell(ls, args.out, title=title)
-    print(f"Generated RVE: actual_rho={solid.mean():.4f} -> saved {out}")
+    print(f"Generated RVE: actual_rho={solid.mean():.4f}, theta=({t1:.1f},{t2:.1f},{t3:.1f})deg, "
+          f"angles=({math.degrees(alpha):.1f},{math.degrees(beta):.1f},{math.degrees(gamma):.1f})deg")
+
+    if args.homogenize:
+        from spinodal_pytopo3d.homogenization import engineering_constants, homogenize_rve
+        # Homogenize in periodic local frame, then rotate analytically via Bond matrix N^T C^H N
+        _, vox_pbc = generate_spinodoid_rve(
+            args.rho, t1, t2, t3, 0.0, 0.0, 0.0,
+            resolution=args.homo_res, wavenumber=args.wavenumber,
+            seed=args.seed, leakage=args.leakage, periodic=True, exact_density=True,
+        )
+        CH_loc, info = homogenize_rve(vox_pbc, solver="fft_pcg", return_info=True)
+        N, *_ = sm.rotation_voigt([alpha], [beta], [gamma])
+        CH = N[0].T @ CH_loc @ N[0]
+        ec = engineering_constants(CH)
+        E_arr = [ec["E1"], ec["E2"], ec["E3"]]
+        print(f"[homogenize] N={args.homo_res}^3 ({info['pcg_iters']} PCG iters, min_eig={info['min_eig']:.4f})")
+        print(f"  E1={ec['E1']:.4f}  E2={ec['E2']:.4f}  E3={ec['E3']:.4f}  "
+              f"(Emax/Emin={max(E_arr)/max(min(E_arr), 1e-12):.2f})")
+        print(f"  G23={ec['G23']:.4f} G13={ec['G13']:.4f} G12={ec['G12']:.4f}  "
+              f"nu12={ec['nu12']:.3f} nu13={ec['nu13']:.3f} nu23={ec['nu23']:.3f}")
+
+    if args.save_stl:
+        stl_p = export_rve_mesh(ls, Path(args.out).with_suffix(".stl"), cell_mm=args.cell_mm)
+        print(f"saved {stl_p}")
+    if args.save_ply:
+        ply_p = export_rve_mesh(ls, Path(args.out).with_suffix(".ply"), cell_mm=args.cell_mm)
+        print(f"saved {ply_p}")
+
+    if not args.no_png:
+        title = (f"rho={args.rho:.2f}, theta=({t1:.0f},{t2:.0f},{t3:.0f})deg, "
+                 f"ang=({math.degrees(alpha):.0f},{math.degrees(beta):.0f},{math.degrees(gamma):.0f})deg")
+        try:
+            out = render_unit_cell(ls, args.out, title=title)
+            print(f"saved {out}")
+        except ModuleNotFoundError as exc:
+            print(f"[render] skipped PNG ({exc}; pass --no-png or install pyvista)")
 
 
 if __name__ == "__main__":

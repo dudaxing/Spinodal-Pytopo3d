@@ -655,6 +655,166 @@ class SpinodoidSurrogate:
             h1=self.h1, h2=self.h2,
         )
 
+    def _ensure_gpu_weights(self):
+        import cupy as cp
+        if not hasattr(self, "_gpu_w"):
+            self._gpu_w = (
+                cp.asarray(self.W1, dtype=cp.float64),
+                cp.asarray(self.b1, dtype=cp.float64),
+                cp.asarray(self.W2, dtype=cp.float64),
+                cp.asarray(self.b2, dtype=cp.float64),
+                cp.asarray(self.W3, dtype=cp.float64),
+                cp.asarray(self.b3, dtype=cp.float64),
+                cp.asarray([1.0 / 0.2, 1.0 / 45.0, 1.0 / 45.0, 1.0 / 45.0], dtype=cp.float64),
+                [cp.asarray(inv, dtype=cp.int32) for inv in _S3_VOIGT_INV],
+            )
+        return self._gpu_w
+
+    def _forward_raw_gpu(self, Xn_g, need_input_jac: bool = False):
+        import cupy as cp
+        W1, b1, W2, b2, W3, b3, _, _ = self._ensure_gpu_weights()
+        a1 = cp.tanh(Xn_g @ W1 + b1)
+        a2 = cp.tanh(a1 @ W2 + b2)
+        Y = a2 @ W3 + b3
+        n = Xn_g.shape[0]
+
+        y_l = cp.clip(Y[:, :3], -8.0, 3.0)
+        y_s = cp.clip(Y[:, 6:9], -10.0, 3.0)
+        l_diag = cp.exp(y_l)
+        s_diag = cp.exp(y_s)
+        l00, l11, l22 = l_diag[:, 0], l_diag[:, 1], l_diag[:, 2]
+        l10, l20, l21 = Y[:, 3], Y[:, 4], Y[:, 5]
+
+        C = cp.zeros((n, 6, 6), dtype=cp.float64)
+        C[:, 0, 0] = l00 * l00
+        C[:, 0, 1] = C[:, 1, 0] = l00 * l10
+        C[:, 0, 2] = C[:, 2, 0] = l00 * l20
+        C[:, 1, 1] = l10 * l10 + l11 * l11
+        C[:, 1, 2] = C[:, 2, 1] = l10 * l20 + l11 * l21
+        C[:, 2, 2] = l20 * l20 + l21 * l21 + l22 * l22
+        C[:, 3, 3] = s_diag[:, 0]
+        C[:, 4, 4] = s_diag[:, 1]
+        C[:, 5, 5] = s_diag[:, 2]
+        if not need_input_jac:
+            return C, None
+
+        da1 = 1.0 - a1 * a1
+        da2 = 1.0 - a2 * a2
+        da1_dX = da1[:, None, :] * W1[None, :, :]
+        dz2_dX = (da1_dX.reshape(4 * n, self.h1) @ W2).reshape(n, 4, self.h2)
+        da2_dX = dz2_dX * da2[:, None, :]
+        dY = (da2_dX.reshape(4 * n, self.h2) @ W3).reshape(n, 4, 9)
+
+        l00c = l00[:, None]; l11c = l11[:, None]; l22c = l22[:, None]
+        l10c = l10[:, None]; l20c = l20[:, None]; l21c = l21[:, None]
+        dL00 = l00c * dY[:, :, 0]
+        dL11 = l11c * dY[:, :, 1]
+        dL22 = l22c * dY[:, :, 2]
+        dL10 = dY[:, :, 3]
+        dL20 = dY[:, :, 4]
+        dL21 = dY[:, :, 5]
+
+        dC = cp.zeros((n, 4, 6, 6), dtype=cp.float64)
+        dC[:, :, 0, 0] = 2.0 * l00c * dL00
+        c01 = l10c * dL00 + l00c * dL10
+        dC[:, :, 0, 1] = c01; dC[:, :, 1, 0] = c01
+        c02 = l20c * dL00 + l00c * dL20
+        dC[:, :, 0, 2] = c02; dC[:, :, 2, 0] = c02
+        dC[:, :, 1, 1] = 2.0 * (l10c * dL10 + l11c * dL11)
+        c12 = l20c * dL10 + l10c * dL20 + l21c * dL11 + l11c * dL21
+        dC[:, :, 1, 2] = c12; dC[:, :, 2, 1] = c12
+        dC[:, :, 2, 2] = 2.0 * (l20c * dL20 + l21c * dL21 + l22c * dL22)
+        dC[:, :, 3, 3] = s_diag[:, 0:1] * dY[:, :, 6]
+        dC[:, :, 4, 4] = s_diag[:, 1:2] * dY[:, :, 7]
+        dC[:, :, 5, 5] = s_diag[:, 2:3] * dY[:, :, 8]
+        return C, dC
+
+    def predict_gpu(
+        self,
+        rho,
+        theta1,
+        theta2,
+        theta3,
+        return_grad: bool = False,
+        chunk_size: int = 32768,
+    ):
+        """GPU-resident (CuPy FP64) exact S3-equivariant SPD surrogate inference
+        and 4D Jacobian; matches CPU `predict()` to machine precision (<1e-13)."""
+        import cupy as cp
+        _, _, _, _, _, _, scales_g, inv_g = self._ensure_gpu_weights()
+        r = cp.asarray(rho, dtype=cp.float64).ravel()
+        t1 = cp.asarray(theta1, dtype=cp.float64).ravel()
+        t2 = cp.asarray(theta2, dtype=cp.float64).ravel()
+        t3 = cp.asarray(theta3, dtype=cp.float64).ravel()
+        n = int(r.size)
+
+        if n > chunk_size:
+            C_out = cp.empty((n, 6, 6), dtype=cp.float64)
+            if not return_grad:
+                for s0 in range(0, n, chunk_size):
+                    s1 = min(s0 + chunk_size, n)
+                    C_out[s0:s1] = self.predict_gpu(
+                        r[s0:s1], t1[s0:s1], t2[s0:s1], t3[s0:s1],
+                        return_grad=False, chunk_size=chunk_size,
+                    )
+                return C_out
+            dr_out = cp.empty((n, 6, 6), dtype=cp.float64)
+            dt1_out = cp.empty((n, 6, 6), dtype=cp.float64)
+            dt2_out = cp.empty((n, 6, 6), dtype=cp.float64)
+            dt3_out = cp.empty((n, 6, 6), dtype=cp.float64)
+            for s0 in range(0, n, chunk_size):
+                s1 = min(s0 + chunk_size, n)
+                cb, drb, d1b, d2b, d3b = self.predict_gpu(
+                    r[s0:s1], t1[s0:s1], t2[s0:s1], t3[s0:s1],
+                    return_grad=True, chunk_size=chunk_size,
+                )
+                C_out[s0:s1] = cb
+                dr_out[s0:s1] = drb
+                dt1_out[s0:s1] = d1b
+                dt2_out[s0:s1] = d2b
+                dt3_out[s0:s1] = d3b
+            return C_out, dr_out, dt1_out, dt2_out, dt3_out
+
+        Xn = cp.empty((n, 4), dtype=cp.float64)
+        Xn[:, 0] = (r - 0.5) / 0.2
+        Xn[:, 1] = (t1 - 45.0) / 45.0
+        Xn[:, 2] = (t2 - 45.0) / 45.0
+        Xn[:, 3] = (t3 - 45.0) / 45.0
+
+        Xn_batch = cp.empty((6 * n, 4), dtype=cp.float64)
+        for pidx, perm in enumerate(_S3_PERMS):
+            sl = slice(pidx * n, (pidx + 1) * n)
+            Xn_batch[sl, 0] = Xn[:, 0]
+            Xn_batch[sl, 1] = Xn[:, 1 + perm[0]]
+            Xn_batch[sl, 2] = Xn[:, 1 + perm[1]]
+            Xn_batch[sl, 3] = Xn[:, 1 + perm[2]]
+
+        if not return_grad:
+            C_batch, _ = self._forward_raw_gpu(Xn_batch, need_input_jac=False)
+            C_avg = cp.zeros((n, 6, 6), dtype=cp.float64)
+            for pidx in range(6):
+                sl = slice(pidx * n, (pidx + 1) * n)
+                inv = inv_g[pidx]
+                C_avg += C_batch[sl][:, inv, :][:, :, inv]
+            C_avg *= (1.0 / 6.0)
+            return C_avg
+
+        C_batch, dC_batch = self._forward_raw_gpu(Xn_batch, need_input_jac=True)
+        C_avg = cp.zeros((n, 6, 6), dtype=cp.float64)
+        dC_dp = cp.zeros((n, 4, 6, 6), dtype=cp.float64)
+        for pidx, perm in enumerate(_S3_PERMS):
+            sl = slice(pidx * n, (pidx + 1) * n)
+            inv = inv_g[pidx]
+            C_avg += C_batch[sl][:, inv, :][:, :, inv]
+            dCp = dC_batch[sl][:, :, inv, :][:, :, :, inv]
+            dC_dp[:, 0] += dCp[:, 0]
+            dC_dp[:, 1 + perm[0]] += dCp[:, 1]
+            dC_dp[:, 1 + perm[1]] += dCp[:, 2]
+            dC_dp[:, 1 + perm[2]] += dCp[:, 3]
+        C_avg *= (1.0 / 6.0)
+        dC_dp *= (1.0 / 6.0) * scales_g[None, :, None, None]
+        return C_avg, dC_dp[:, 0], dC_dp[:, 1], dC_dp[:, 2], dC_dp[:, 3]
+
     @classmethod
     def load(cls, path: str | Path) -> "SpinodoidSurrogate":
         d = np.load(path)

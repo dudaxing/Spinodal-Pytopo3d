@@ -22,15 +22,33 @@ the paper's setting).
 
 from __future__ import annotations
 
+import os
+import pickle
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
+
+def save_checkpoint_atomic(path: str | Path, payload: dict):
+    """Atomically persist an optimizer checkpoint via temp-file + os.replace."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    with open(tmp, "wb") as f:
+        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, p)
+
+
+def load_checkpoint(path: str | Path) -> dict:
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
 from . import spinodal_material as sm
 from .interpolation import heaviside_projection
 from .mma import MMASolver
-from .spinodal_fea import SpinodalFEA, SpinodalParams
+from .spinodal_fea import SpinodalFEA, SpinodalParams, nematic_orientation_regularization
 
 
 class ALGradientUpdater:
@@ -57,6 +75,37 @@ class ALGradientUpdater:
         """Hook for continuation transitions (kept as no-op for AL to avoid
         sudden step-size spikes when p jumps)."""
         pass
+
+    def state_dict(self) -> dict:
+        return {
+            "relaxation": float(self.relaxation),
+            "f_old": float(self.f_old),
+            "f_old_2": float(self.f_old_2),
+            "_init": bool(self._init),
+            "lamda": None if not self._init else self.lamda.copy(),
+            "mu": None if not self._init else float(self.mu),
+            "mu_max": None if not self._init else float(self.mu_max),
+            "g_accum": None if not self._init else float(self.g_accum),
+            "mu_update_iter": None if not self._init else int(self.mu_update_iter),
+            "df_0": None if not self._init else float(self.df_0),
+            "dL_0": None if (not self._init or self.dL_0 is None) else float(self.dL_0),
+            "dg_0": None if not self._init else self.dg_0.copy(),
+        }
+
+    def load_state_dict(self, state: dict):
+        self.relaxation = float(state["relaxation"])
+        self.f_old = float(state["f_old"])
+        self.f_old_2 = float(state["f_old_2"])
+        self._init = bool(state["_init"])
+        if self._init:
+            self.lamda = np.asarray(state["lamda"], dtype=float).copy()
+            self.mu = float(state["mu"])
+            self.mu_max = float(state["mu_max"])
+            self.g_accum = float(state["g_accum"])
+            self.mu_update_iter = int(state["mu_update_iter"])
+            self.df_0 = float(state["df_0"])
+            self.dL_0 = None if state["dL_0"] is None else float(state["dL_0"])
+            self.dg_0 = np.asarray(state["dg_0"], dtype=float).copy()
 
     def update(self, z0, f, df_dz, g, dg_dz, it, move_vector):
         z0 = z0.reshape(-1, 1)
@@ -166,6 +215,29 @@ class SIGradientUpdater:
         sudden step-size spikes when p jumps)."""
         pass
 
+    def state_dict(self) -> dict:
+        return {
+            "tau": float(self.tau),
+            "_init": bool(self._init),
+            "lamda": None if not self._init else self.lamda.copy(),
+            "mu": None if not self._init else float(self.mu),
+            "mu_max": None if not self._init else float(self.mu_max),
+            "df_0": None if not self._init else float(self.df_0),
+            "dL_0": None if (not self._init or self.dL_0 is None) else float(self.dL_0),
+            "dg_0": None if not self._init else self.dg_0.copy(),
+        }
+
+    def load_state_dict(self, state: dict):
+        self.tau = float(state["tau"])
+        self._init = bool(state["_init"])
+        if self._init:
+            self.lamda = np.asarray(state["lamda"], dtype=float).copy()
+            self.mu = float(state["mu"])
+            self.mu_max = float(state["mu_max"])
+            self.df_0 = float(state["df_0"])
+            self.dL_0 = None if state["dL_0"] is None else float(state["dL_0"])
+            self.dg_0 = np.asarray(state["dg_0"], dtype=float).copy()
+
     def update(self, z0, f, df_dz, g, dg_dz, it, move_vector):
         z0 = z0.reshape(-1, 1)
         df = df_dz.reshape(z0.shape).copy()
@@ -222,17 +294,38 @@ class RiemannianSO3Updater:
     (where cantilever flange stiff axes align with global x1).
     """
 
-    def __init__(self, move_angle: float = 0.25):
+    def __init__(self, move_angle: float = 0.25, momentum: float = 0.0):
         self.move_angle = float(move_angle)
+        self.momentum = float(np.clip(momentum, 0.0, 0.95))
         self.relaxation = 1.0
         self.g_scale = None
         self.f_old = 1e30
         self.f_old_2 = 1e30
         self._steps = 0
+        self._vel = None
 
     def reset_scale(self):
         self.g_scale = None
+        self._vel = None
         self.relaxation = min(max(self.relaxation, 0.5), 1.0)
+
+    def state_dict(self) -> dict:
+        return {
+            "relaxation": float(self.relaxation),
+            "g_scale": None if self.g_scale is None else float(self.g_scale),
+            "f_old": float(self.f_old),
+            "f_old_2": float(self.f_old_2),
+            "_steps": int(self._steps),
+            "_vel": None if self._vel is None else self._vel.copy(),
+        }
+
+    def load_state_dict(self, state: dict):
+        self.relaxation = float(state["relaxation"])
+        self.g_scale = None if state["g_scale"] is None else float(state["g_scale"])
+        self.f_old = float(state["f_old"])
+        self.f_old_2 = float(state["f_old_2"])
+        self._steps = int(state["_steps"])
+        self._vel = None if state.get("_vel") is None else np.asarray(state["_vel"], dtype=float).copy()
 
     def update(self, U_rot: np.ndarray, f: float, dc_domega: np.ndarray,
                active_mask: Optional[np.ndarray] = None,
@@ -251,16 +344,26 @@ class RiemannianSO3Updater:
         if strict_descent:
             if f > self.f_old or (self.f_old - self.f_old_2) * (f - self.f_old) < 0:
                 self.relaxation = max(self.relaxation * 0.5, 1e-4)
+                self._vel = None
             else:
                 self.relaxation = min(self.relaxation * 1.15, 1.0)
         else:
             if (self.f_old - self.f_old_2) * (f - self.f_old) < 0:
                 self.relaxation = max(self.relaxation * 0.5, 1e-3)
+                self._vel = None
             else:
                 self.relaxation = min(self.relaxation * 1.15, 1.0)
 
         step = (self.move_angle * self.relaxation) / self.g_scale
-        dw = -dc_domega * step
+        dw_raw = -dc_domega * step
+        if self.momentum > 0.0:
+            if self._vel is None or self._vel.shape != dw_raw.shape:
+                self._vel = dw_raw.copy()
+            else:
+                self._vel = self.momentum * self._vel + (1.0 - self.momentum) * dw_raw
+            dw = self._vel
+        else:
+            dw = dw_raw
         dwn = np.linalg.norm(dw, axis=1, keepdims=True)
         clip_fac = np.minimum(1.0, self.move_angle / np.maximum(dwn, 1e-15))
         dw = dw * clip_fac
@@ -279,7 +382,8 @@ def _oc_volume_step(fea: SpinodalFEA, z: np.ndarray, Frac: np.ndarray,
                     dc_dz: np.ndarray, dc_dFrac: np.ndarray,
                     dvol_dz: np.ndarray, dvol_dFrac: np.ndarray,
                     params: SpinodalParams, opt: "OptOptions",
-                    passive_z: np.ndarray):
+                    passive_z: np.ndarray,
+                    passive_void: Optional[np.ndarray] = None):
     """Coupled Optimality-Criteria (OC) update on (z, Frac) with exact 1D
     Lagrange-multiplier bisection enforcing mean(rho_bar(z) * Frac) == volfrac.
 
@@ -316,6 +420,7 @@ def _oc_volume_step(fea: SpinodalFEA, z: np.ndarray, Frac: np.ndarray,
         f_base = np.maximum(Frac, opt.rho_min)
 
     has_passive = bool(np.any(passive_z))
+    has_void = bool(passive_void is not None and np.any(passive_void))
     p_fval = (float(np.clip(opt.passive_frac_value, opt.rho_min, opt.rho_max))
               if (has_passive and opt.passive_frac_value is not None) else None)
 
@@ -323,13 +428,15 @@ def _oc_volume_step(fea: SpinodalFEA, z: np.ndarray, Frac: np.ndarray,
         zn = np.clip(z_base * (ratio_z / lam) ** damp, z_lo, z_hi)
         if has_passive:
             zn[passive_z] = 1.0
+        if has_void:
+            zn[passive_void] = 0.0
         if opt_f:
             fn = np.clip(f_base * (ratio_f / lam) ** damp, f_lo, f_hi)
             if p_fval is not None:
                 fn[passive_z] = p_fval
         else:
             fn = Frac
-        rb, _ = heaviside_projection(fea.filter_fwd(zn), params.beta, params.eta)
+        rb, _ = heaviside_projection(fea.filter_z_fwd(zn), params.beta, params.eta)
         return zn, fn, float(np.mean(rb * fn))
 
     # Scale-free dynamic bracketing around median sensitivity ratio
@@ -410,8 +517,14 @@ class OptOptions:
     angle_period: int = 20
     angle_phase_frac: float = 0.7       # run angle sub-iters for it < frac*max_iter
     angle_phase_iter: Optional[int] = None
+    orient_reg: float = 0.0             # nematic SO(3) spatial smoothness weight (0=off)
+    orient_momentum: float = 0.0        # Riemannian heavy-ball momentum in [0, 0.95)
     passive_z: Optional[np.ndarray] = None
+    passive_void: Optional[np.ndarray] = None
     passive_frac_value: Optional[float] = None
+    checkpoint_path: Optional[str] = None
+    checkpoint_every: int = 20
+    resume: bool = False
     verbose: bool = True
     log_every: int = 10
 
@@ -443,8 +556,14 @@ def _angle_subiterations_so3(fea, z, Frac, U_rot, params, so3_sub_updater, obj0,
     so3_sub_updater.reset_scale()
     for _ in range(opt.angle_subiters):
         o = fea.analyze(z, Frac, None, None, None, params, cache=cache, U_rot=U_rot)
+        f_eff = o["c"] / obj0
+        g_eff = o["dc_domega"] / obj0
+        if opt.orient_reg > 0.0:
+            r_val, dr_dw = nematic_orientation_regularization(fea, U_rot, rho_bar)
+            f_eff += opt.orient_reg * r_val
+            g_eff = g_eff + opt.orient_reg * dr_dw
         U_rot, _ = so3_sub_updater.update(
-            U_rot, o["c"] / obj0, o["dc_domega"] / obj0,
+            U_rot, f_eff, g_eff,
             active_mask=active, strict_descent=True,
         )
     return U_rot
@@ -480,11 +599,22 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
         if opt.verbose:
             print("[init] orientation seeded from isotropic principal-stress frames")
 
+    passive_void = np.zeros(nele, dtype=bool)
+    if opt.passive_void is not None:
+        passive_void = np.asarray(opt.passive_void, dtype=bool).ravel()
+        if passive_void.size != nele:
+            raise ValueError(f"passive_void has {passive_void.size} entries, expected {nele}")
+        fea.set_passive_void(passive_void)
+        z[passive_void] = 0.0
+    else:
+        fea.set_passive_void(None)
+
     passive_z = np.zeros(nele, dtype=bool)
     if opt.passive_z is not None:
         passive_z = np.asarray(opt.passive_z, dtype=bool).ravel()
         if passive_z.size != nele:
             raise ValueError(f"passive_z has {passive_z.size} entries, expected {nele}")
+        passive_z = passive_z & ~passive_void
         z[passive_z] = 1.0
         if opt.passive_frac_value is not None:
             Frac[passive_z] = float(np.clip(opt.passive_frac_value, opt.rho_min, opt.rho_max))
@@ -492,6 +622,9 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
     # --- bounds & move vectors ---
     z_lower = np.zeros(nele); z_upper = np.ones(nele)
     frac_lower = np.full(nele, opt.rho_min); frac_upper = np.full(nele, opt.rho_max)
+    if passive_void.any():
+        z_lower[passive_void] = 0.0
+        z_upper[passive_void] = 0.0
     if passive_z.any():
         z_lower[passive_z] = 1.0
         z_upper[passive_z] = 1.0
@@ -502,6 +635,8 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
     mv_frac = opt.move_frac if opt.optimize_density else 0.0
     move_z = np.full(nele, opt.move_z)
     move_frac = np.full(nele, mv_frac)
+    if passive_void.any():
+        move_z[passive_void] = 0.0
     if passive_z.any():
         move_z[passive_z] = 0.0
         if opt.passive_frac_value is not None:
@@ -536,8 +671,8 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
             )
             angle_mv = np.full(3 * nele, opt.move_angle)
     if use_so3:
-        so3_updater = RiemannianSO3Updater(move_angle=opt.move_angle)
-        so3_sub_updater = RiemannianSO3Updater(move_angle=opt.move_angle)
+        so3_updater = RiemannianSO3Updater(move_angle=opt.move_angle, momentum=opt.orient_momentum)
+        so3_sub_updater = RiemannianSO3Updater(move_angle=opt.move_angle, momentum=opt.orient_momentum)
 
     angle_phase_end = (int(opt.angle_phase_iter) if opt.angle_phase_iter is not None
                        else int(opt.angle_phase_frac * opt.max_iter))
@@ -555,8 +690,62 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
     hist = {"c": [], "vol": [], "g": [], "change": [], "beta": [], "penal": []}
     obj0 = None
     last = None
+    start_it = 0
 
-    for it in range(opt.max_iter):
+    if opt.resume and opt.checkpoint_path and os.path.exists(opt.checkpoint_path):
+        ck = load_checkpoint(opt.checkpoint_path)
+        start_it = int(ck["it"]) + 1
+        z = np.asarray(ck["z"], dtype=float).copy()
+        Frac = np.asarray(ck["Frac"], dtype=float).copy()
+        alpha = np.asarray(ck["alpha"], dtype=float).copy()
+        beta = np.asarray(ck["beta"], dtype=float).copy()
+        gamma = np.asarray(ck["gamma"], dtype=float).copy()
+        if use_so3 and ck.get("U_rot") is not None:
+            U_rot = np.asarray(ck["U_rot"], dtype=float).copy()
+        params.penal = float(ck["penal"])
+        params.beta = float(ck["beta_proj"])
+        cont_k = int(ck["cont_k"])
+        cont_iters = int(ck["cont_iters"])
+        cont_done = bool(ck["cont_done"])
+        beta_ramp_start = ck["beta_ramp_start"]
+        z_quiet = int(ck["z_quiet"])
+        g_last = float(ck["g_last"])
+        obj0 = ck["obj0"]
+        hist = {k: list(v) for k, v in ck["hist"].items()}
+        if mma_solver is not None and ck.get("mma_state") is not None:
+            mma_solver.load_state_dict(ck["mma_state"])
+        if updater is not None and ck.get("updater_state") is not None:
+            updater.load_state_dict(ck["updater_state"])
+        if angle_updater is not None and ck.get("angle_updater_state") is not None:
+            angle_updater.load_state_dict(ck["angle_updater_state"])
+        if so3_updater is not None and ck.get("so3_state") is not None:
+            so3_updater.load_state_dict(ck["so3_state"])
+        if so3_sub_updater is not None and ck.get("so3_sub_state") is not None:
+            so3_sub_updater.load_state_dict(ck["so3_sub_state"])
+        if opt.verbose:
+            print(f"[resume] loaded checkpoint {opt.checkpoint_path} -> resuming from it {start_it}/{opt.max_iter}")
+
+    def _save_ckpt(cur_it: int):
+        if not opt.checkpoint_path:
+            return
+        payload = {
+            "it": int(cur_it),
+            "z": z, "Frac": Frac, "alpha": alpha, "beta": beta, "gamma": gamma,
+            "U_rot": U_rot,
+            "penal": float(params.penal), "beta_proj": float(params.beta),
+            "cont_k": int(cont_k), "cont_iters": int(cont_iters),
+            "cont_done": bool(cont_done), "beta_ramp_start": beta_ramp_start,
+            "z_quiet": int(z_quiet), "g_last": float(g_last),
+            "obj0": obj0, "hist": hist,
+            "mma_state": None if mma_solver is None else mma_solver.state_dict(),
+            "updater_state": None if updater is None else updater.state_dict(),
+            "angle_updater_state": None if angle_updater is None else angle_updater.state_dict(),
+            "so3_state": None if so3_updater is None else so3_updater.state_dict(),
+            "so3_sub_state": None if so3_sub_updater is None else so3_sub_updater.state_dict(),
+        }
+        save_checkpoint_atomic(opt.checkpoint_path, payload)
+
+    for it in range(start_it, opt.max_iter):
         if opt.penal_steps:
             if not cont_done and (
                     cont_iters >= opt.penal_iters[cont_k]
@@ -614,13 +803,24 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
         g_last = g
         z_old, frac_old = z.copy(), Frac.copy()
 
+        def _so3_step_obj_grad():
+            f_eff = c / obj0
+            g_eff = out["dc_domega"] / obj0
+            if opt.orient_reg > 0.0:
+                r_val, dr_dw = nematic_orientation_regularization(fea, U_rot, out["rho_bar"])
+                f_eff += opt.orient_reg * r_val
+                g_eff = g_eff + opt.orient_reg * dr_dw
+            return f_eff, g_eff
+
         if opt_mode == "oc":
             z, Frac = _oc_volume_step(
                 fea, z, Frac, out["dc_dz"], out["dc_dFrac"],
-                out["dvol_dz"], out["dvol_dFrac"], params, opt, passive_z
+                out["dvol_dz"], out["dvol_dFrac"], params, opt, passive_z,
+                passive_void=passive_void,
             )
+            f_ori, g_ori = _so3_step_obj_grad()
             U_rot, ang_chg = so3_updater.update(
-                U_rot, c / obj0, out["dc_domega"] / obj0,
+                U_rot, f_ori, g_ori,
                 active_mask=(out["rho_bar"] > 0.1), strict_descent=False,
             )
             z_change = float(np.max(np.abs(z - z_old)))
@@ -640,8 +840,9 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
             x_new = mma_solver.update(x_old, f0_val, df0, fval, dfdx)
             z = x_new[:nele]
             Frac = x_new[nele:2 * nele]
+            f_ori, g_ori = _so3_step_obj_grad()
             U_rot, ang_chg = so3_updater.update(
-                U_rot, c / obj0, out["dc_domega"] / obj0,
+                U_rot, f_ori, g_ori,
                 active_mask=(out["rho_bar"] > 0.1), strict_descent=False,
             )
             z_change = float(np.max(np.abs(z - z_old)))
@@ -655,8 +856,9 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
             x_new = updater.update(x_old, c / obj0, df, g, dg, it, move_vector)
             z = x_new[:nele]
             Frac = x_new[nele:2 * nele]
+            f_ori, g_ori = _so3_step_obj_grad()
             U_rot, ang_chg = so3_updater.update(
-                U_rot, c / obj0, out["dc_domega"] / obj0,
+                U_rot, f_ori, g_ori,
                 active_mask=(out["rho_bar"] > 0.1), strict_descent=False,
             )
             z_change = float(np.max(np.abs(z - z_old)))
@@ -687,11 +889,24 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
             print(f"it {it:4d} | c={c:.4e} | c/c0={c/obj0:.4f} | vol={vol:.4f} "
                   f"| g={g:+.2e} | p={params.penal:.1f} | beta={params.beta:.2f} | chg={change:.2e}")
 
+        if opt.checkpoint_path and opt.checkpoint_every > 0 and ((it + 1) % opt.checkpoint_every == 0):
+            _save_ckpt(it)
+
         if (change < opt.tol and params.beta >= opt.beta_max - 1e-9
                 and g < 1e-3):
             if opt.verbose:
                 print(f"Converged at it {it} (change {change:.2e}, beta={params.beta:.1f}).")
+            _save_ckpt(it)
             break
+    else:
+        if opt.checkpoint_path and opt.max_iter > start_it:
+            _save_ckpt(opt.max_iter - 1)
+
+    if last is None:
+        if use_so3:
+            last = fea.analyze(z, Frac, None, None, None, params, U_rot=U_rot)
+        else:
+            last = fea.analyze(z, Frac, alpha, beta, gamma, params)
 
     if use_so3:
         alpha, beta, gamma = sm.rot3_to_euler(U_rot)

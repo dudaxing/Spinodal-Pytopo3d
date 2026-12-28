@@ -163,20 +163,39 @@ def run(args):
     freedofs0, fixeddof0 = build_cantilever_supports(nelx, nely, nelz, ndof, args.symmetry)
     print(f"[support] fixed DOFs: {fixeddof0.size}")
     passive_z = make_load_pad_mask(nelx, nely, nelz, args.load_pad_radius, args.symmetry)
+    passive_void = None
     passive_frac_value = args.load_pad_frac if passive_z.any() else None
+    if args.domain_config:
+        from spinodal_pytopo3d.design_domain import load_domain_config
+        dcfg = load_domain_config(args.domain_config, nelx=nelx, nely=nely, nelz=nelz)
+        if dcfg["passive_void"].any():
+            passive_void = dcfg["passive_void"]
+            print(f"[domain] passive_void obstacle elements = {int(passive_void.sum())} "
+                  f"({100.0 * passive_void.mean():.1f}%)")
+        if dcfg["passive_solid"].any():
+            passive_z = passive_z | dcfg["passive_solid"]
+            if dcfg["passive_frac_value"] is not None:
+                passive_frac_value = float(dcfg["passive_frac_value"])
+            elif passive_frac_value is None:
+                passive_frac_value = args.load_pad_frac
+            print(f"[domain] passive_solid elements = {int(passive_z.sum())}")
+        if dcfg["has_custom_bc"]:
+            F = dcfg["F"] if dcfg["F"].ndim == 1 else dcfg["F"][:, 0]
+            freedofs0 = dcfg["freedofs0"]
+            print(f"[domain] loaded custom supports/loads from {args.domain_config}")
     if passive_z.any():
-        pad_vol = passive_z.sum() * passive_frac_value / (nelx * nely * nelz)
+        pad_vol = passive_z.sum() * (passive_frac_value or 1.0) / (nelx * nely * nelz)
         print(f"[load-pad] passive elements={int(passive_z.sum())}, radius={args.load_pad_radius:g}, "
-              f"Frac={passive_frac_value:g}, minimum volume contribution={pad_vol:.5f}")
+              f"Frac={passive_frac_value}, minimum volume contribution={pad_vol:.5f}")
     mirror_filter = (args.symmetry == "half-y")
     H, Hs = build_filter(nelx, nely, nelz, rmin, mirror_y0=mirror_filter)
     if mirror_filter:
         print("[filter] y=0 mirror-symmetric density filter enabled for half-y domain")
 
     fea = SpinodalFEA(nelx, nely, nelz, F, freedofs0, H, Hs,
-                      spinodal_class="columnar", use_pardiso=not args.no_pardiso,
-                      use_gpu=args.use_gpu, cg_tol=args.cg_tol)
-    print(f"[solver] {fea.solver_name}")
+                      spinodal_class=args.spinodal_class, use_pardiso=not args.no_pardiso,
+                      use_gpu=args.use_gpu, cg_tol=args.cg_tol, gpu_precond=args.gpu_precond)
+    print(f"[solver] {fea.solver_name} | class={args.spinodal_class}")
 
     if args.fig5 and opt_mode in ("mma", "oc"):
         # MMA/OC converge each p-stage much faster than legacy AL; allocate ~58%
@@ -215,7 +234,11 @@ def run(args):
             beta_period=fig5_beta_period, beta_max=25.0,
             optimizer=opt_mode, use_so3=False,
             si_schedule=si, scale_dg=not args.no_scale_dg, cont_tol=cont_tol,
-            passive_z=passive_z, passive_frac_value=1.0 if passive_z.any() else None,
+            passive_z=passive_z, passive_void=passive_void,
+            passive_frac_value=1.0 if passive_z.any() else None,
+            checkpoint_path=(os.path.join(args.checkpoint_dir, f"cantilever_baseline{args.tag}.ckpt")
+                             if args.checkpoint_dir else None),
+            checkpoint_every=args.checkpoint_every, resume=args.resume,
             max_iter=args.maxiter, verbose=False,
         )
         res0 = optimize(fea, opt0)
@@ -226,7 +249,8 @@ def run(args):
         print("=" * 60, "\n[baseline] standard solid-isotropic SIMP\n", "=" * 60, sep="")
         xPhys0, f0 = simp_topopt(nelx, nely, nelz, args.volfrac, args.penal, H, Hs,
                                  F, freedofs0, maxiter=max(args.maxiter, 300),
-                                 use_pardiso=not args.no_pardiso, Emin=Emin)
+                                 use_pardiso=not args.no_pardiso,
+                                 use_gpu=args.use_gpu, cg_tol=args.cg_tol, Emin=Emin)
         print(f"\n[baseline] f0 = {f0:.6e}\n")
 
     cases = ["shell", "truss"] if args.case == "both" else [args.case]
@@ -234,6 +258,8 @@ def run(args):
     for case in cases:
         print("=" * 60, f"\n[spinodal] case = {case}\n", "=" * 60, sep="")
         fea.reset_gpu_warmstart()
+        ckpt_path = (os.path.join(args.checkpoint_dir, f"cantilever_{case}{args.tag}.ckpt")
+                     if args.checkpoint_dir else None)
         if args.fig5:
             opt = OptOptions(
                 volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
@@ -247,8 +273,11 @@ def run(args):
                 angle_subiters=(args.angle_subiters if args.angle_subiters is not None
                                 else (20 if opt_mode in ("mma", "oc") else 30)),
                 angle_period=25, angle_phase_iter=fig5_ang_end,
+                orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
                 init_orient_from_stress=args.init_orient_from_stress,
-                passive_z=passive_z, passive_frac_value=passive_frac_value,
+                passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
+                checkpoint_path=ckpt_path, checkpoint_every=args.checkpoint_every,
+                resume=args.resume,
                 max_iter=args.maxiter,
             )
         else:
@@ -257,9 +286,12 @@ def run(args):
                 rho_min=0.3, rho_max=0.7,
                 optimize_density=(case == "truss"),
                 optimizer=opt_mode, use_so3=use_so3,
+                orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
                 beta0=beta0, si_schedule=si, scale_dg=not args.no_scale_dg,
                 init_orient_from_stress=args.init_orient_from_stress,
-                passive_z=passive_z, passive_frac_value=passive_frac_value,
+                passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
+                checkpoint_path=ckpt_path, checkpoint_every=args.checkpoint_every,
+                resume=args.resume,
                 max_iter=args.maxiter,
                 beta_start_iter=min(150, args.maxiter // 3),
             )
@@ -433,13 +465,29 @@ def build_argparser():
                    help="seed columnar orientation from the principal-strain direction "
                         "of one initial solve instead of starting all angles at 0; "
                         "mitigates orientation local minima (Senhora 2022 S2.2)")
+    p.add_argument("--spinodal-class", choices=["columnar", "isotropic", "lamellar", "cubic"],
+                   default="columnar", help="single-class spinodal polynomial material")
     p.add_argument("--no-pardiso", action="store_true")
     p.add_argument("--no-baseline", action="store_true",
                    help="skip the solid-SIMP baseline (f/f0=NaN); saves time on large meshes")
-    p.add_argument("--use-gpu", action="store_true", help="GPU CG solve (cupy/RTX)")
+    p.add_argument("--use-gpu", action="store_true", help="GPU CG solve (cupy/RTX/L4)")
+    p.add_argument("--gpu-precond", choices=["block_jacobi", "jacobi"], default="block_jacobi",
+                   help="GPU CG preconditioner (default: 3x3 nodal block_jacobi)")
     p.add_argument("--cg-tol", type=float, default=1e-8, help="GPU CG relative residual tolerance")
+    p.add_argument("--checkpoint-dir", default=None,
+                   help="directory for periodic optimizer checkpoints (enables --resume)")
+    p.add_argument("--checkpoint-every", type=int, default=20,
+                   help="iterations between checkpoint saves")
+    p.add_argument("--resume", action="store_true",
+                   help="resume from existing checkpoints in --checkpoint-dir")
     p.add_argument("--angle-subiters", type=int, default=None,
                    help="override periodic orientation sub-iterations (default: 20 MMA/OC, 30 AL)")
+    p.add_argument("--orient-reg", type=float, default=0.0,
+                   help="nematic SO(3) spatial orientation smoothness regularization weight (0=off)")
+    p.add_argument("--orient-momentum", type=float, default=0.0,
+                   help="Riemannian heavy-ball momentum for SO(3) updates in [0, 0.95)")
+    p.add_argument("--domain-config", default=None,
+                   help="JSON general-domain config (passive_void obstacles, passive_solid, custom BCs)")
     p.add_argument("--stl", action="store_true", help="export STL of each design")
     p.add_argument("--vtk", action="store_true", help="export VTK (density + orientation)")
     return p

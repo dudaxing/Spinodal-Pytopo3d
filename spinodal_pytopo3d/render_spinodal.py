@@ -309,7 +309,7 @@ def _eval_blended_grf(pts: np.ndarray, corner_entries, base: np.ndarray,
 
 
 def build_spinodal_field(mask, frac, alpha, beta, gamma, xc, yc, zc, m, n_waves, seed,
-                         phases=None, blend: bool = True, active_macro=None):
+                         phases=None, blend: bool = True, active_macro=None, use_gpu: bool = False):
     """Return a positive-inside microstructure level set (cutoff - phi).
 
     The paper's density rho is solid volume fraction: solid is
@@ -333,6 +333,92 @@ def build_spinodal_field(mask, frac, alpha, beta, gamma, xc, yc, zc, m, n_waves,
     kappa = np.float32(2 * np.pi * m)
     nx_v, ny_v, nz_v = len(xc), len(yc), len(zc)
     micro = np.full((nx_v, ny_v, nz_v), np.float32(-1.0), dtype=np.float32)
+
+    if use_gpu and blend:
+        try:
+            import cupy as cp
+            if active_macro is not None:
+                band = ndi.binary_dilation(active_macro >= 0.0, iterations=1)
+            else:
+                band = np.ones((nx_v, ny_v, nz_v), dtype=bool)
+            act_i, act_j, act_k = np.nonzero(band)
+            if act_i.size > 0:
+                px_a = xc[act_i]; py_a = yc[act_j]; pz_a = zc[act_k]
+                dx0 = np.clip(np.floor(px_a - 0.5).astype(np.int32), 0, nx - 1)
+                dy0 = np.clip(np.floor(py_a - 0.5).astype(np.int32), 0, ny - 1)
+                dz0 = np.clip(np.floor(pz_a - 0.5).astype(np.int32), 0, nz - 1)
+                dx1 = np.minimum(dx0 + 1, nx - 1)
+                dy1 = np.minimum(dy0 + 1, ny - 1)
+                dz1 = np.minimum(dz0 + 1, nz - 1)
+                sx = _smoothstep(np.clip(px_a - (dx0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                sy = _smoothstep(np.clip(py_a - (dy0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                sz = _smoothstep(np.clip(pz_a - (dz0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                wx0_a, wx1_a = np.float32(1.0) - sx, sx
+                wy0_a, wy1_a = np.float32(1.0) - sy, sy
+                wz0_a, wz1_a = np.float32(1.0) - sz, sz
+
+                owner_flat = (
+                    nearest[0].astype(np.int32) * (nx * nz)
+                    + nearest[1].astype(np.int32) * nz
+                    + nearest[2].astype(np.int32)
+                )
+                uniq_owners = np.unique(owner_flat)
+                o2c = np.full(ny * nx * nz, -1, dtype=np.int32)
+                o2c[uniq_owners] = np.arange(uniq_owners.size, dtype=np.int32)
+                cmap = o2c[owner_flat]
+
+                n_own = uniq_owners.size
+                vecs_tab = np.empty((n_own, n_waves, 3), dtype=np.float32)
+                frac_tab = np.empty(n_own, dtype=np.float32)
+                for ci, fid in enumerate(uniq_owners):
+                    oy = int(fid // (nx * nz))
+                    rem = int(fid - oy * (nx * nz))
+                    ox = rem // nz; oz = rem - ox * nz
+                    R = rotation(float(alpha[oy, ox, oz]), float(beta[oy, ox, oz]), float(gamma[oy, ox, oz]))
+                    vecs_tab[ci] = (base @ R.T).astype(np.float32)
+                    frac_tab[ci] = float(np.clip(frac[oy, ox, oz], 1e-5, 1.0 - 1e-5))
+
+                vecs_g = cp.asarray(vecs_tab)
+                frac_g = cp.asarray(frac_tab)
+                cos_p_g = cp.asarray(np.cos(phases).astype(np.float32))
+                sin_p_g = cp.asarray(np.sin(phases).astype(np.float32))
+                scale_g = cp.float32(np.sqrt(2.0 / n_waves))
+                corners = [
+                    (dx0, dy0, dz0, wx0_a * wy0_a * wz0_a),
+                    (dx0, dy0, dz1, wx0_a * wy0_a * wz1_a),
+                    (dx0, dy1, dz0, wx0_a * wy1_a * wz0_a),
+                    (dx0, dy1, dz1, wx0_a * wy1_a * wz1_a),
+                    (dx1, dy0, dz0, wx1_a * wy0_a * wz0_a),
+                    (dx1, dy0, dz1, wx1_a * wy0_a * wz1_a),
+                    (dx1, dy1, dz0, wx1_a * wy1_a * wz0_a),
+                    (dx1, dy1, dz1, wx1_a * wy1_a * wz1_a),
+                ]
+                pts_all = np.column_stack([px_a, py_a, pz_a]).astype(np.float32)
+                vals_all = np.empty(act_i.size, dtype=np.float32)
+                batch = 16384
+                for s0 in range(0, act_i.size, batch):
+                    s1 = min(s0 + batch, act_i.size)
+                    pts_g = cp.asarray(pts_all[s0:s1])
+                    C_g = cp.zeros((s1 - s0, n_waves), dtype=cp.float32)
+                    S_g = cp.zeros((s1 - s0, n_waves), dtype=cp.float32)
+                    fr_g = cp.zeros(s1 - s0, dtype=cp.float32)
+                    for cx_c, cy_c, cz_c, w_c in corners:
+                        cid = cp.asarray(cmap[cy_c[s0:s1], cx_c[s0:s1], cz_c[s0:s1]])
+                        wg = cp.asarray(w_c[s0:s1])
+                        fr_g += wg * frac_g[cid]
+                        th = cp.einsum("bi,bwi->bw", pts_g, vecs_g[cid]) * kappa
+                        C_g += wg[:, None] * cp.cos(th)
+                        S_g += wg[:, None] * cp.sin(th)
+                    phi_raw_g = (C_g @ cos_p_g - S_g @ sin_p_g) * scale_g
+                    var_g = cp.mean(C_g * C_g + S_g * S_g, axis=1)
+                    phi_np = cp.asnumpy(phi_raw_g / cp.sqrt(cp.maximum(var_g, cp.float32(1e-6))))
+                    fr_np = np.clip(cp.asnumpy(fr_g), 1e-5, 1.0 - 1e-5)
+                    cut_np = (np.sqrt(2.0) * special.erfinv(2.0 * fr_np - 1.0)).astype(np.float32)
+                    vals_all[s0:s1] = cut_np - phi_np
+                micro[act_i, act_j, act_k] = vals_all
+            return micro
+        except Exception as exc:
+            print(f"[render:gpu] fallback to CPU GRF ({exc})")
 
     def _is_active(xs, ys, zs):
         if xs.start >= xs.stop or ys.start >= ys.stop or zs.start >= zs.stop:
@@ -624,6 +710,8 @@ def main():
                    help="mirror a half-x symmetry result across x=0 into full span (e.g. MBB beam)")
     p.add_argument("--no-blend", action="store_true",
                    help="use legacy piecewise-constant per-cell GRF instead of C^1 variance-normalized blending")
+    p.add_argument("--use-gpu", action="store_true",
+                   help="accelerate C^1 GRF microstructure embedding on GPU (CuPy)")
     args = p.parse_args()
 
     fields, nx, ny, nz, raw = load_npz_fields(args.npz)
@@ -662,7 +750,8 @@ def main():
                                      fields["beta"], fields["gamma"], xc, yc, zc,
                                      m_eff, args.n_waves, args.seed, phases,
                                      blend=not args.no_blend,
-                                     active_macro=macro_solid)
+                                     active_macro=macro_solid,
+                                     use_gpu=args.use_gpu)
         final = np.minimum(micro, macro_solid)
 
     if args.declutter and not args.envelope_only:

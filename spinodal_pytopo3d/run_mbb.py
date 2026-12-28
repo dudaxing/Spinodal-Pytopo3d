@@ -153,13 +153,14 @@ def run(args):
     free, fixed = build_mbb_supports(nx, ny, nz, ndof, args.symmetry)
     H, Hs = build_filter_fast(nx, ny, nz, rmin, mirror_y0=mirror_y0, mirror_x0=mirror_x0)
     fea = SpinodalFEA(nx, ny, nz, F, free, H, Hs,
-                      spinodal_class="columnar", use_pardiso=not args.no_pardiso,
-                      use_gpu=args.use_gpu)
+                      spinodal_class=args.spinodal_class, use_pardiso=not args.no_pardiso,
+                      use_gpu=args.use_gpu, cg_tol=args.cg_tol, gpu_precond=args.gpu_precond)
 
     eff_nx = 2 * nx if mirror_x0 else nx
     eff_ny = 2 * ny if mirror_y0 else ny
     print(f"[mbb] domain {nx}x{ny}x{nz} ({args.symmetry} -> full {eff_nx}x{eff_ny}x{nz}), "
-          f"rmin={rmin:.2f}, load={args.load}, optimizer={args.optimizer}, solver={fea.solver_name}")
+          f"class={args.spinodal_class}, rmin={rmin:.2f}, load={args.load}, "
+          f"optimizer={args.optimizer}, solver={fea.solver_name}")
     print(f"[mbb] fixed DOFs={fixed.size}, free DOFs={free.size}, sum(F)={F.sum():.4f}")
 
     p_steps = (1.0, 1.5, 2.0, 2.5, 3.0)
@@ -181,6 +182,9 @@ def run(args):
             move_z=0.08, move_frac=0.0, move_angle=0.0, Emin=Emin, angle_subiters=0,
             penal_steps=p_steps, penal_iters=p_iters,
             beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
+            checkpoint_path=(os.path.join(args.checkpoint_dir, f"mbb_baseline{args.tag}.ckpt")
+                             if args.checkpoint_dir else None),
+            checkpoint_every=args.checkpoint_every, resume=args.resume,
             max_iter=args.maxiter, verbose=False,
         )
         res0 = optimize(fea, opt0)
@@ -201,6 +205,9 @@ def run(args):
             penal_steps=p_steps, penal_iters=p_iters,
             beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
             angle_subiters=12, angle_period=25, angle_phase_iter=sum(p_iters),
+            checkpoint_path=(os.path.join(args.checkpoint_dir, f"mbb_{case}{args.tag}.ckpt")
+                             if args.checkpoint_dir else None),
+            checkpoint_every=args.checkpoint_every, resume=args.resume,
             max_iter=args.maxiter, verbose=True, log_every=25,
         )
         res = optimize(fea, opt)
@@ -261,10 +268,17 @@ def build_argparser():
     p.add_argument("--symmetry", choices=["quarter", "half-x", "none"], default="quarter")
     p.add_argument("--load", choices=["line", "point"], default="line")
     p.add_argument("--optimizer", choices=["mma", "oc", "al", "si"], default="mma")
+    p.add_argument("--spinodal-class", choices=["columnar", "isotropic", "lamellar", "cubic"],
+                   default="columnar", help="single-class spinodal polynomial material")
     p.add_argument("--no-stress-seed", action="store_true")
     p.add_argument("--no-pardiso", action="store_true")
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--use-gpu", action="store_true")
+    p.add_argument("--gpu-precond", choices=["block_jacobi", "jacobi"], default="block_jacobi")
+    p.add_argument("--cg-tol", type=float, default=1e-8)
+    p.add_argument("--checkpoint-dir", default=None)
+    p.add_argument("--checkpoint-every", type=int, default=20)
+    p.add_argument("--resume", action="store_true")
     p.add_argument("--outdir", default=None)
     p.add_argument("--tag", default="")
     return p

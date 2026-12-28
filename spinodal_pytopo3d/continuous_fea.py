@@ -17,6 +17,7 @@ while `RiemannianSO3Updater` rotates each element's local material frame U_e.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -30,8 +31,8 @@ from . import spinodal_material as sm
 from .fea_element import isotropic_D
 from .interpolation import macro_interpolation
 from .mma import MMASolver
-from .optimizer import RiemannianSO3Updater
-from .spinodal_fea import SpinodalFEA, SpinodalParams
+from .optimizer import RiemannianSO3Updater, load_checkpoint, save_checkpoint_atomic
+from .spinodal_fea import SpinodalFEA, SpinodalParams, nematic_orientation_regularization
 from .surrogate import SpinodoidSurrogate, project_thetas_feasible
 
 DEFAULT_SURROGATE_PATH = (
@@ -107,6 +108,7 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         use_pardiso: bool = True,
         use_gpu: bool = False,
         cg_tol: float = 1e-8,
+        gpu_precond: str = "block_jacobi",
         load_weights: Optional[np.ndarray] = None,
     ):
         F_arr = np.asarray(F, dtype=np.float64)
@@ -133,6 +135,7 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
             nelx, nely, nelz, F_1d, freedofs0, H, Hs,
             spinodal_class="columnar", h=h,
             use_pardiso=use_pardiso, use_gpu=use_gpu, cg_tol=cg_tol,
+            gpu_precond=gpu_precond,
         )
         if surrogate is None:
             self.surrogate = SpinodoidSurrogate.load(DEFAULT_SURROGATE_PATH)
@@ -140,14 +143,17 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
             self.surrogate = SpinodoidSurrogate.load(surrogate)
         else:
             self.surrogate = surrogate
+        if self._gpu:
+            self._F_multi_fd_g = self._cp.asarray(self.F_multi[self.freedofs0, :], dtype=self._cp.float64)
+            self._D_iso_g = self._cp.asarray(isotropic_D(1.0, 0.3), dtype=self._cp.float64)
 
     def _solve_multi_free(self, B: np.ndarray) -> np.ndarray:
-        """Solve Kff @ X = B for 2D B:(nfree, n_lc) using a single CPU factorization."""
+        """Solve Kff @ X = B for 2D B:(nfree, n_lc) using a single factorization
+        on CPU or single-upload per-loadcase warm-started GPU PCG."""
         if B.shape[1] == 1:
             return self._solve_free(B[:, 0])[:, None]
         if self._gpu:
-            cols = [self._solve_free_gpu(B[:, l]) for l in range(B.shape[1])]
-            return np.column_stack(cols)
+            return self._solve_multi_free_gpu(B)
         sol = self._solver(self.Kff, B)
         return sol[:, None] if sol.ndim == 1 else sol
 
@@ -157,7 +163,7 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         if self.n_lc == 1:
             self.load_weights = np.ones(1, dtype=np.float64)
             return self.load_weights
-        rho_tilde = self.filter_fwd(z)
+        rho_tilde = self.filter_z_fwd(z)
         E_simp, _, _, _ = macro_interpolation(
             rho_tilde, params.penal, params.beta, params.eta, params.Emin
         )
@@ -180,7 +186,7 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         multi-loadcase problems (weighted stress outer-product average)."""
         if self.n_lc == 1:
             return super().isotropic_principal_frame(z, params, nu=nu)
-        rho_tilde = self.filter_fwd(z)
+        rho_tilde = self.filter_z_fwd(z)
         E_simp, _, _, _ = macro_interpolation(
             rho_tilde, params.penal, params.beta, params.eta, params.Emin
         )
@@ -223,7 +229,7 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         params: SpinodalParams,
         filter_theta: bool = True,
     ):
-        rho_tilde = self.filter_fwd(z)
+        rho_tilde = self.filter_z_fwd(z)
         E_simp, dE_drt, rho_bar, d_rho_bar = macro_interpolation(
             rho_tilde, params.penal, params.beta, params.eta, params.Emin
         )
@@ -233,6 +239,12 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
             t3_p = self.filter_fwd(t3)
         else:
             t1_p, t2_p, t3_p = t1, t2, t3
+        if self._gpu and getattr(self, "_gpu_full", False):
+            CH_g, dr_g, d1_g, d2_g, d3_g = self.surrogate.predict_gpu(
+                Frac, t1_p, t2_p, t3_p, return_grad=True
+            )
+            return (E_simp, dE_drt, rho_bar, d_rho_bar, t1_p, t2_p, t3_p,
+                    CH_g, dr_g, d1_g, d2_g, d3_g)
         CH, dCH_drho, dCH_dt1, dCH_dt2, dCH_dt3 = self.surrogate.predict(
             Frac, t1_p, t2_p, t3_p, return_grad=True
         )
@@ -261,48 +273,108 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
          CH, dCH_drho, dCH_dt1, dCH_dt2, dCH_dt3) = cache
 
         N, dN0, dN1, dN2 = sm.rotation_voigt_from_U(U_rot)
-        NchN = np.einsum("eki,ekl,elj->eij", N, CH, N, optimize=True)
-        D_all = E_simp[:, None, None] * NchN
 
-        elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = np.bincount(
-            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
-        )
-        fd = self.freedofs0
-        U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
-        U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
+        if self._gpu and getattr(self, "_gpu_full", False):
+            cp = self._cp
+            E_g = cp.asarray(E_simp, dtype=cp.float64)
+            CH_g = CH if isinstance(CH, cp.ndarray) else cp.asarray(CH, dtype=cp.float64)
+            dr_g = dCH_drho if isinstance(dCH_drho, cp.ndarray) else cp.asarray(dCH_drho, dtype=cp.float64)
+            d1_g = dCH_dt1 if isinstance(dCH_dt1, cp.ndarray) else cp.asarray(dCH_dt1, dtype=cp.float64)
+            d2_g = dCH_dt2 if isinstance(dCH_dt2, cp.ndarray) else cp.asarray(dCH_dt2, dtype=cp.float64)
+            d3_g = dCH_dt3 if isinstance(dCH_dt3, cp.ndarray) else cp.asarray(dCH_dt3, dtype=cp.float64)
+            N_g = cp.asarray(N, dtype=cp.float64)
 
-        ce0 = np.zeros(nele, dtype=np.float64)
-        dc_dFrac = np.zeros(nele, dtype=np.float64)
-        dc_dt1_p = np.zeros(nele, dtype=np.float64)
-        dc_dt2_p = np.zeros(nele, dtype=np.float64)
-        dc_dt3_p = np.zeros(nele, dtype=np.float64)
-        dc_domega = np.zeros((nele, 3), dtype=np.float64)
-        c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
-        eps_first = None
+            NchN_g = cp.einsum("eki,ekl,elj->eij", N_g, CH_g, N_g)
+            D_all_g = E_g[:, None, None] * NchN_g
+            self._assemble_kff_gpu(D_all_g)
 
-        for l in range(self.n_lc):
-            wl = float(self.load_weights[l])
-            Ue = U_all[self.edof0, l]
-            eps = np.einsum("gsd,ed->egs", self.B_int, Ue, optimize=True)
-            if l == 0 and return_strain:
-                eps_first = eps.mean(axis=1)
-            Neps = np.einsum("eik,egk->egi", N, eps, optimize=True)
-            ce0_l = np.einsum("egi,eij,egj->e", Neps, CH, Neps, optimize=True)
-            c_per_lc[l] = float(np.sum(E_simp * ce0_l))
-            ce0 += wl * ce0_l
-            dc_dFrac -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_drho, Neps, optimize=True)
-            dc_dt1_p -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_dt1, Neps, optimize=True)
-            dc_dt2_p -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_dt2, Neps, optimize=True)
-            dc_dt3_p -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_dt3, Neps, optimize=True)
-            for ax_i, dN in enumerate((dN0, dN1, dN2)):
-                dNeps = np.einsum("eik,egk->egi", dN, eps, optimize=True)
-                dc_domega[:, ax_i] -= (
-                    wl * E_simp * 2.0 * np.einsum("egi,eij,egj->e", dNeps, CH, Neps, optimize=True)
-                )
+            U_all_g = cp.zeros((self.ndof, self.n_lc), dtype=cp.float64)
+            U_all_g[self._fd_g, :] = self._solve_multi_free_gpu_dev(self._F_multi_fd_g)
 
-        c = float(np.sum(E_simp * ce0))
-        dc_dz = self.filter_T(-ce0 * dE_drt)
+            ce0_g = cp.zeros(nele, dtype=cp.float64)
+            dc_dFrac_g = cp.zeros(nele, dtype=cp.float64)
+            dc_dt1_g = cp.zeros(nele, dtype=cp.float64)
+            dc_dt2_g = cp.zeros(nele, dtype=cp.float64)
+            dc_dt3_g = cp.zeros(nele, dtype=cp.float64)
+            dc_domega_g = cp.zeros((nele, 3), dtype=cp.float64)
+            c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
+            eps_first = None
+
+            dN_g_list = [cp.asarray(dN, dtype=cp.float64) for dN in (dN0, dN1, dN2)]
+            for l in range(self.n_lc):
+                wl = float(self.load_weights[l])
+                Ue_g = U_all_g[self._edof0_g, l]
+                eps_g = cp.einsum("gsd,ed->egs", self._B_int_g, Ue_g)
+                if l == 0 and return_strain:
+                    eps_first = cp.asnumpy(eps_g.mean(axis=1))
+                Neps_g = cp.einsum("eik,egk->egi", N_g, eps_g)
+                CH_Neps_g = cp.einsum("eij,egj->egi", CH_g, Neps_g)
+                ce0_l_g = cp.einsum("egi,egi->e", Neps_g, CH_Neps_g)
+                c_per_lc[l] = float(cp.sum(E_g * ce0_l_g))
+                ce0_g += wl * ce0_l_g
+                wE = wl * E_g
+                dc_dFrac_g -= wE * cp.einsum("egi,eij,egj->e", Neps_g, dr_g, Neps_g)
+                dc_dt1_g -= wE * cp.einsum("egi,eij,egj->e", Neps_g, d1_g, Neps_g)
+                dc_dt2_g -= wE * cp.einsum("egi,eij,egj->e", Neps_g, d2_g, Neps_g)
+                dc_dt3_g -= wE * cp.einsum("egi,eij,egj->e", Neps_g, d3_g, Neps_g)
+                for ax_i, dN_g in enumerate(dN_g_list):
+                    dNeps_g = cp.einsum("eik,egk->egi", dN_g, eps_g)
+                    dc_domega_g[:, ax_i] -= wE * 2.0 * cp.einsum("egi,egi->e", dNeps_g, CH_Neps_g)
+
+            c = float(cp.sum(E_g * ce0_g))
+            ce0 = cp.asnumpy(ce0_g)
+            dc_dFrac = cp.asnumpy(dc_dFrac_g)
+            dc_dt1_p = cp.asnumpy(dc_dt1_g)
+            dc_dt2_p = cp.asnumpy(dc_dt2_g)
+            dc_dt3_p = cp.asnumpy(dc_dt3_g)
+            dc_domega = cp.asnumpy(dc_domega_g)
+            U_all = cp.asnumpy(U_all_g)
+            CH_out = cp.asnumpy(CH_g)
+        else:
+            NchN = np.einsum("eki,ekl,elj->eij", N, CH, N, optimize=True)
+            D_all = E_simp[:, None, None] * NchN
+
+            elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
+            self.Kff.data[:] = np.bincount(
+                self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+            )
+            fd = self.freedofs0
+            U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
+            U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
+
+            ce0 = np.zeros(nele, dtype=np.float64)
+            dc_dFrac = np.zeros(nele, dtype=np.float64)
+            dc_dt1_p = np.zeros(nele, dtype=np.float64)
+            dc_dt2_p = np.zeros(nele, dtype=np.float64)
+            dc_dt3_p = np.zeros(nele, dtype=np.float64)
+            dc_domega = np.zeros((nele, 3), dtype=np.float64)
+            c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
+            eps_first = None
+
+            for l in range(self.n_lc):
+                wl = float(self.load_weights[l])
+                Ue = U_all[self.edof0, l]
+                eps = np.einsum("gsd,ed->egs", self.B_int, Ue, optimize=True)
+                if l == 0 and return_strain:
+                    eps_first = eps.mean(axis=1)
+                Neps = np.einsum("eik,egk->egi", N, eps, optimize=True)
+                ce0_l = np.einsum("egi,eij,egj->e", Neps, CH, Neps, optimize=True)
+                c_per_lc[l] = float(np.sum(E_simp * ce0_l))
+                ce0 += wl * ce0_l
+                dc_dFrac -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_drho, Neps, optimize=True)
+                dc_dt1_p -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_dt1, Neps, optimize=True)
+                dc_dt2_p -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_dt2, Neps, optimize=True)
+                dc_dt3_p -= wl * E_simp * np.einsum("egi,eij,egj->e", Neps, dCH_dt3, Neps, optimize=True)
+                for ax_i, dN in enumerate((dN0, dN1, dN2)):
+                    dNeps = np.einsum("eik,egk->egi", dN, eps, optimize=True)
+                    dc_domega[:, ax_i] -= (
+                        wl * E_simp * 2.0 * np.einsum("egi,eij,egj->e", dNeps, CH, Neps, optimize=True)
+                    )
+
+            c = float(np.sum(E_simp * ce0))
+            CH_out = CH
+
+        dc_dz = self.filter_z_T(-ce0 * dE_drt)
         if filter_theta:
             dc_dt1 = self.filter_T(dc_dt1_p)
             dc_dt2 = self.filter_T(dc_dt2_p)
@@ -312,13 +384,13 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
 
         V = rho_bar * Frac
         vol = float(np.mean(V))
-        dvol_dz = self.filter_T(d_rho_bar * Frac / nele)
+        dvol_dz = self.filter_z_T(d_rho_bar * Frac / nele)
         dvol_dFrac = rho_bar / nele
 
         res = dict(
             U=U_all[:, 0] if self.n_lc == 1 else U_all,
             c=c, c_per_lc=c_per_lc, vol=vol, rho_bar=rho_bar, E_simp=E_simp, V=V,
-            theta1_phys=t1_p, theta2_phys=t2_p, theta3_phys=t3_p, CH=CH,
+            theta1_phys=t1_p, theta2_phys=t2_p, theta3_phys=t3_p, CH=CH_out,
             dc_dz=dc_dz, dc_dFrac=dc_dFrac,
             dc_dt1=dc_dt1, dc_dt2=dc_dt2, dc_dt3=dc_dt3,
             dc_domega=dc_domega,
@@ -331,31 +403,51 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
     def analyze_solid_isotropic(self, z: np.ndarray, params: SpinodalParams, nu: float = 0.3) -> Dict:
         """Analyze pure solid isotropic SIMP (rho=1, E=1, nu=0.3) for single or multi-loadcase."""
         nele = self.nele
-        rho_tilde = self.filter_fwd(z)
+        rho_tilde = self.filter_z_fwd(z)
         E_simp, dE_drt, rho_bar, d_rho_bar = macro_interpolation(
             rho_tilde, params.penal, params.beta, params.eta, params.Emin
         )
-        D_iso = isotropic_D(1.0, nu)
-        D_all = E_simp[:, None, None] * D_iso[None, :, :]
-        elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
-        self.Kff.data[:] = np.bincount(
-            self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
-        )
-        fd = self.freedofs0
-        U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
-        U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
-        ce0 = np.zeros(nele, dtype=np.float64)
-        c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
-        for l in range(self.n_lc):
-            Ue = U_all[self.edof0, l]
-            eps = np.einsum("gsd,ed->egs", self.B_int, Ue, optimize=True)
-            ce0_l = np.einsum("egi,ij,egj->e", eps, D_iso, eps, optimize=True)
-            c_per_lc[l] = float(np.sum(E_simp * ce0_l))
-            ce0 += float(self.load_weights[l]) * ce0_l
-        c = float(np.sum(E_simp * ce0))
-        dc_dz = self.filter_T(-ce0 * dE_drt)
+        if self._gpu and getattr(self, "_gpu_full", False):
+            cp = self._cp
+            D_iso_g = self._D_iso_g if abs(nu - 0.3) < 1e-12 else cp.asarray(isotropic_D(1.0, nu), dtype=cp.float64)
+            E_g = cp.asarray(E_simp, dtype=cp.float64)
+            D_all_g = E_g[:, None, None] * D_iso_g[None, :, :]
+            self._assemble_kff_gpu(D_all_g)
+            U_all_g = cp.zeros((self.ndof, self.n_lc), dtype=cp.float64)
+            U_all_g[self._fd_g, :] = self._solve_multi_free_gpu_dev(self._F_multi_fd_g)
+            ce0_g = cp.zeros(nele, dtype=cp.float64)
+            c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
+            for l in range(self.n_lc):
+                Ue_g = U_all_g[self._edof0_g, l]
+                eps_g = cp.einsum("gsd,ed->egs", self._B_int_g, Ue_g)
+                ce0_l_g = cp.einsum("egi,ij,egj->e", eps_g, D_iso_g, eps_g)
+                c_per_lc[l] = float(cp.sum(E_g * ce0_l_g))
+                ce0_g += float(self.load_weights[l]) * ce0_l_g
+            c = float(cp.sum(E_g * ce0_g))
+            ce0 = cp.asnumpy(ce0_g)
+            U_all = cp.asnumpy(U_all_g)
+        else:
+            D_iso = isotropic_D(1.0, nu)
+            D_all = E_simp[:, None, None] * D_iso[None, :, :]
+            elem_vals = (D_all.reshape(nele, 36) @ self.Mmat).ravel()
+            self.Kff.data[:] = np.bincount(
+                self._dup_r, weights=elem_vals[self._active], minlength=self.Kff.data.size
+            )
+            fd = self.freedofs0
+            U_all = np.zeros((self.ndof, self.n_lc), dtype=np.float64)
+            U_all[fd, :] = self._solve_multi_free(self.F_multi[fd, :])
+            ce0 = np.zeros(nele, dtype=np.float64)
+            c_per_lc = np.zeros(self.n_lc, dtype=np.float64)
+            for l in range(self.n_lc):
+                Ue = U_all[self.edof0, l]
+                eps = np.einsum("gsd,ed->egs", self.B_int, Ue, optimize=True)
+                ce0_l = np.einsum("egi,ij,egj->e", eps, D_iso, eps, optimize=True)
+                c_per_lc[l] = float(np.sum(E_simp * ce0_l))
+                ce0 += float(self.load_weights[l]) * ce0_l
+            c = float(np.sum(E_simp * ce0))
+        dc_dz = self.filter_z_T(-ce0 * dE_drt)
         vol = float(np.mean(rho_bar))
-        dvol_dz = self.filter_T(d_rho_bar / nele)
+        dvol_dz = self.filter_z_T(d_rho_bar / nele)
         return dict(U=U_all[:, 0] if self.n_lc == 1 else U_all, c=c, c_per_lc=c_per_lc,
                     vol=vol, rho_bar=rho_bar, E_simp=E_simp, dc_dz=dc_dz, dvol_dz=dvol_dz)
 
@@ -391,8 +483,17 @@ class ContinuousOptOptions:
     angle_subiters: int = 10
     angle_period: int = 25
     angle_phase_iter: Optional[int] = None
+    orient_reg: float = 0.0            # nematic SO(3) spatial smoothness weight (0=off)
+    orient_momentum: float = 0.0       # Riemannian heavy-ball momentum in [0, 0.95)
     passive_z: Optional[np.ndarray] = None
+    passive_void: Optional[np.ndarray] = None
     passive_frac_value: Optional[float] = None
+    max_stress: Optional[float] = None     # >0 enables 2nd MMA constraint (p-norm Von Mises stress)
+    stress_pnorm: float = 8.0
+    stress_relax_q: float = 0.5
+    checkpoint_path: Optional[str] = None
+    checkpoint_every: int = 20
+    resume: bool = False
     verbose: bool = True
     log_every: int = 20
 
@@ -402,14 +503,23 @@ def _angle_subiterations_cont(fea: ContinuousSpinodoidFEA, z, Frac, t1, t2, t3,
     cache = fea.macro_material_cache_cont(
         z, Frac, t1, t2, t3, params, filter_theta=opt.filter_theta
     )
-    active = cache[2] > 0.1
+    rho_bar = cache[2]
+    active = rho_bar > 0.1
     so3_sub.reset_scale()
     for _ in range(opt.angle_subiters):
         o = fea.analyze_continuous(
             z, Frac, t1, t2, t3, params, U_rot, cache=cache, filter_theta=opt.filter_theta
         )
+        f_eff = o["c"] / obj0
+        g_eff = o["dc_domega"] / obj0
+        if opt.orient_reg > 0.0:
+            r_val, dr_dw = nematic_orientation_regularization(
+                fea, U_rot, rho_bar, axis_weights=(0.5, 0.5, 1.0)
+            )
+            f_eff += opt.orient_reg * r_val
+            g_eff = g_eff + opt.orient_reg * dr_dw
         U_rot, _ = so3_sub.update(
-            U_rot, o["c"] / obj0, o["dc_domega"] / obj0,
+            U_rot, f_eff, g_eff,
             active_mask=active, strict_descent=True,
         )
     return U_rot
@@ -422,8 +532,15 @@ def optimize_solid_baseline_mma(fea: ContinuousSpinodoidFEA, opt: ContinuousOptO
     z = np.full(nele, min(opt.volfrac, 1.0))
     z_lo = np.zeros(nele); z_hi = np.ones(nele)
     mv = np.full(nele, opt.move_z)
+    pv = np.zeros(nele, dtype=bool)
+    if opt.passive_void is not None:
+        pv = np.asarray(opt.passive_void, dtype=bool).ravel()
+        fea.set_passive_void(pv)
+        z[pv] = 0.0; z_lo[pv] = 0.0; z_hi[pv] = 0.0; mv[pv] = 0.0
+    else:
+        fea.set_passive_void(None)
     if opt.passive_z is not None:
-        pz = np.asarray(opt.passive_z, dtype=bool).ravel()
+        pz = np.asarray(opt.passive_z, dtype=bool).ravel() & ~pv
         z[pz] = 1.0; z_lo[pz] = 1.0; z_hi[pz] = 1.0; mv[pz] = 0.0
 
     mma = MMASolver(z_lo, z_hi, m=1, move=mv)
@@ -476,6 +593,14 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
     t3 = np.full(nele, float(opt.init_thetas[2]))
     U_rot = np.broadcast_to(np.eye(3), (nele, 3, 3)).copy()
 
+    passive_void = np.zeros(nele, dtype=bool)
+    if opt.passive_void is not None:
+        passive_void = np.asarray(opt.passive_void, dtype=bool).ravel()
+        fea.set_passive_void(passive_void)
+        z[passive_void] = 0.0
+    else:
+        fea.set_passive_void(None)
+
     # Seed orientation from unbiased isotropic principal stress frame
     if opt.init_orient_from_stress and opt.move_angle > 0.0:
         p0_seed = opt.penal_steps[0] if opt.penal_steps else opt.penal
@@ -486,7 +611,7 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
 
     passive_z = np.zeros(nele, dtype=bool)
     if opt.passive_z is not None:
-        passive_z = np.asarray(opt.passive_z, dtype=bool).ravel()
+        passive_z = np.asarray(opt.passive_z, dtype=bool).ravel() & ~passive_void
         z[passive_z] = 1.0
         if opt.passive_frac_value is not None:
             Frac[passive_z] = float(np.clip(opt.passive_frac_value, opt.rho_min, opt.rho_max))
@@ -499,18 +624,21 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
     mv_f = np.full(nele, opt.move_frac if opt.optimize_density else 0.0)
     mv_t = np.full(3 * nele, (opt.move_theta_deg / 90.0) if opt.optimize_thetas else 0.0)
 
+    if passive_void.any():
+        z_lo[passive_void] = 0.0; z_hi[passive_void] = 0.0; mv_z[passive_void] = 0.0
     if passive_z.any():
         z_lo[passive_z] = 1.0; z_hi[passive_z] = 1.0; mv_z[passive_z] = 0.0
         if opt.passive_frac_value is not None:
             fv = float(np.clip(opt.passive_frac_value, opt.rho_min, opt.rho_max))
             f_lo[passive_z] = fv; f_hi[passive_z] = fv; mv_f[passive_z] = 0.0
 
+    use_stress = bool(opt.max_stress is not None and opt.max_stress > 0.0)
     lower = np.concatenate([z_lo, f_lo, t_lo])
     upper = np.concatenate([z_hi, f_hi, t_hi])
     move_vec = np.concatenate([mv_z, mv_f, mv_t])
-    mma = MMASolver(lower, upper, m=1, move=move_vec)
-    so3_updater = RiemannianSO3Updater(move_angle=opt.move_angle)
-    so3_sub = RiemannianSO3Updater(move_angle=opt.move_angle)
+    mma = MMASolver(lower, upper, m=2 if use_stress else 1, move=move_vec)
+    so3_updater = RiemannianSO3Updater(move_angle=opt.move_angle, momentum=opt.orient_momentum)
+    so3_sub = RiemannianSO3Updater(move_angle=opt.move_angle, momentum=opt.orient_momentum)
 
     p0 = opt.penal_steps[0] if opt.penal_steps else opt.penal
     params = SpinodalParams(penal=p0, beta=opt.beta0, eta=opt.eta, Emin=opt.Emin)
@@ -524,12 +652,56 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         "c": [], "vol": [], "g": [], "change": [], "beta": [], "penal": [],
         "frac_lamellar": [], "frac_columnar": [], "frac_cubic": [], "frac_isotropic": [],
         "mean_aniso": [], "mean_t1": [], "mean_t2": [], "mean_t3": [],
+        "sigma_pn": [], "sigma_max": [],
     }
     zeros_3n = np.zeros(3 * nele, dtype=float)
     obj0 = None
     last = None
+    start_it = 0
 
-    for it in range(opt.max_iter):
+    if opt.resume and opt.checkpoint_path and os.path.exists(opt.checkpoint_path):
+        ck = load_checkpoint(opt.checkpoint_path)
+        start_it = int(ck["it"]) + 1
+        z = np.asarray(ck["z"], dtype=float).copy()
+        Frac = np.asarray(ck["Frac"], dtype=float).copy()
+        t1 = np.asarray(ck["t1"], dtype=float).copy()
+        t2 = np.asarray(ck["t2"], dtype=float).copy()
+        t3 = np.asarray(ck["t3"], dtype=float).copy()
+        U_rot = np.asarray(ck["U_rot"], dtype=float).copy()
+        params.penal = float(ck["penal"])
+        params.beta = float(ck["beta_proj"])
+        cont_k = int(ck["cont_k"])
+        cont_iters = int(ck["cont_iters"])
+        cont_done = bool(ck["cont_done"])
+        beta_start = ck["beta_start"]
+        obj0 = ck["obj0"]
+        hist = {k: list(v) for k, v in ck["hist"].items()}
+        if ck.get("mma_state") is not None:
+            mma.load_state_dict(ck["mma_state"])
+        if ck.get("so3_state") is not None:
+            so3_updater.load_state_dict(ck["so3_state"])
+        if ck.get("so3_sub_state") is not None:
+            so3_sub.load_state_dict(ck["so3_sub_state"])
+        if opt.verbose:
+            print(f"[resume] loaded continuous checkpoint {opt.checkpoint_path} -> it {start_it}/{opt.max_iter}",
+                  flush=True)
+
+    def _save_ckpt(cur_it: int):
+        if not opt.checkpoint_path:
+            return
+        save_checkpoint_atomic(opt.checkpoint_path, {
+            "it": int(cur_it),
+            "z": z, "Frac": Frac, "t1": t1, "t2": t2, "t3": t3, "U_rot": U_rot,
+            "penal": float(params.penal), "beta_proj": float(params.beta),
+            "cont_k": int(cont_k), "cont_iters": int(cont_iters),
+            "cont_done": bool(cont_done), "beta_start": beta_start,
+            "obj0": obj0, "hist": hist,
+            "mma_state": mma.state_dict(),
+            "so3_state": so3_updater.state_dict(),
+            "so3_sub_state": so3_sub.state_dict(),
+        })
+
+    for it in range(start_it, opt.max_iter):
         if opt.penal_steps:
             if not cont_done and cont_iters >= opt.penal_iters[cont_k]:
                 cont_k += 1; cont_iters = 0
@@ -577,9 +749,29 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
             out["dc_dz"], out["dc_dFrac"],
             90.0 * out["dc_dt1"], 90.0 * out["dc_dt2"], 90.0 * out["dc_dt3"],
         ]) * f0_scale
-        dfdx = np.concatenate([out["dvol_dz"], out["dvol_dFrac"], zeros_3n])[None, :] * v_scale
+        dfdx_vol = np.concatenate([out["dvol_dz"], out["dvol_dFrac"], zeros_3n]) * v_scale
+        if use_stress:
+            from .multiphysics import compute_pnorm_stress_and_grad
+            s_out = compute_pnorm_stress_and_grad(
+                fea, z, Frac, t1, t2, t3, params, U_rot, out,
+                p_norm=opt.stress_pnorm, q_relax=opt.stress_relax_q,
+                filter_theta=opt.filter_theta,
+            )
+            s_lim = float(opt.max_stress)
+            g_s = (s_out["sigma_pn"] - s_lim) / s_lim
+            dfdx_s = np.concatenate([
+                s_out["ds_dz"], s_out["ds_dFrac"],
+                90.0 * s_out["ds_dt1"], 90.0 * s_out["ds_dt2"], 90.0 * s_out["ds_dt3"],
+            ]) / s_lim
+            fval_mma = np.array([g * v_scale, g_s])
+            dfdx_mma = np.vstack([dfdx_vol, dfdx_s])
+            hist["sigma_pn"].append(s_out["sigma_pn"])
+            hist["sigma_max"].append(s_out["sigma_max"])
+        else:
+            fval_mma = np.array([g * v_scale])
+            dfdx_mma = dfdx_vol[None, :]
 
-        x_new = mma.update(x_old, c * f0_scale, df0, np.array([g * v_scale]), dfdx)
+        x_new = mma.update(x_old, c * f0_scale, df0, fval_mma, dfdx_mma)
         z = x_new[:nele]
         Frac = x_new[nele:2 * nele]
         if opt.optimize_thetas:
@@ -594,8 +786,16 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
             t1, t2, t3 = thetas_new[:, 0], thetas_new[:, 1], thetas_new[:, 2]
 
         # --- Gimbal-lock-free SO(3) orientation update ---
+        f_ori = c / obj0
+        g_ori = out["dc_domega"] / obj0
+        if opt.orient_reg > 0.0:
+            r_val, dr_dw = nematic_orientation_regularization(
+                fea, U_rot, out["rho_bar"], axis_weights=(0.5, 0.5, 1.0)
+            )
+            f_ori += opt.orient_reg * r_val
+            g_ori = g_ori + opt.orient_reg * dr_dw
         U_rot, ang_chg = so3_updater.update(
-            U_rot, c / obj0, out["dc_domega"] / obj0,
+            U_rot, f_ori, g_ori,
             active_mask=(out["rho_bar"] > 0.1), strict_descent=False,
         )
 
@@ -640,10 +840,22 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
                 flush=True,
             )
 
+        if opt.checkpoint_path and opt.checkpoint_every > 0 and ((it + 1) % opt.checkpoint_every == 0):
+            _save_ckpt(it)
+
         if change < opt.tol and params.beta >= opt.beta_max - 1e-9 and abs(g) < 1e-3:
             if opt.verbose:
                 print(f"Converged at it {it} (change={change:.2e}, beta={params.beta:.1f}).")
+            _save_ckpt(it)
             break
+    else:
+        if opt.checkpoint_path and opt.max_iter > start_it:
+            _save_ckpt(opt.max_iter - 1)
+
+    if last is None:
+        last = fea.analyze_continuous(
+            z, Frac, t1, t2, t3, params, U_rot, filter_theta=opt.filter_theta
+        )
 
     alpha, beta, gamma = sm.rot3_to_euler(U_rot)
     return dict(
@@ -737,6 +949,7 @@ def build_continuous_spinodoid_surface(
     mirror_x: bool = False,
     declutter: bool = True,
     return_volume: bool = False,
+    use_gpu: bool = False,
 ):
     """Embed a spatially varying continuous-(rho, theta1, theta2, theta3, U)
     spinodoid GRF inside the macro envelope with exact C^1 variance-normalized
@@ -798,75 +1011,171 @@ def build_continuous_spinodoid_surface(
     micro_sdf = np.full((xc.size, yc.size, zc.size), np.float32(10.0), dtype=np.float32)
     macro_band = macro_sdf <= np.float32(2.0 / spc)
 
-    for ix0 in range(nx):
-        xs = xr[ix0]
-        if xs.start == xs.stop:
-            continue
-        ix1 = min(ix0 + 1, nx - 1)
-        wx1 = _smoothstep(np.clip(xc[xs] - (ix0 + 0.5), 0.0, 1.0)).astype(np.float32)
-        wx0 = np.float32(1.0) - wx1
-        for iy0 in range(ny):
-            ys = yr[iy0]
-            if ys.start == ys.stop:
+    gpu_done = False
+    if use_gpu:
+        try:
+            import cupy as cp
+            # Vectorized batched GPU evaluation over all active macro_band voxels
+            # (zero triple Python loop over nx*ny*nz cells!)
+            act_i, act_j, act_k = np.nonzero(macro_band)
+            if act_i.size > 0:
+                px_a = xc[act_i]; py_a = yc[act_j]; pz_a = zc[act_k]
+                dx0 = np.clip(np.floor(px_a - 0.5).astype(np.int32), 0, nx - 1)
+                dy0 = np.clip(np.floor(py_a - 0.5).astype(np.int32), 0, ny - 1)
+                dz0 = np.clip(np.floor(pz_a - 0.5).astype(np.int32), 0, nz - 1)
+                dx1 = np.minimum(dx0 + 1, nx - 1)
+                dy1 = np.minimum(dy0 + 1, ny - 1)
+                dz1 = np.minimum(dz0 + 1, nz - 1)
+                sx = _smoothstep(np.clip(px_a - (dx0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                sy = _smoothstep(np.clip(py_a - (dy0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                sz = _smoothstep(np.clip(pz_a - (dz0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                wx0_a, wx1_a = np.float32(1.0) - sx, sx
+                wy0_a, wy1_a = np.float32(1.0) - sy, sy
+                wz0_a, wz1_a = np.float32(1.0) - sz, sz
+
+                # Collect unique solid owner cells referenced by active corners
+                owner_flat = (
+                    nearest[0].astype(np.int32) * (nx * nz)
+                    + nearest[1].astype(np.int32) * nz
+                    + nearest[2].astype(np.int32)
+                )  # shape (ny, nx, nz)
+                uniq_owners = np.unique(owner_flat)
+                owner_to_compact = np.full(ny * nx * nz, -1, dtype=np.int32)
+                owner_to_compact[uniq_owners] = np.arange(uniq_owners.size, dtype=np.int32)
+                compact_map = owner_to_compact[owner_flat]  # (ny, nx, nz)
+
+                n_own = uniq_owners.size
+                vecs_tab = np.empty((n_own, n_waves, 3), dtype=np.float32)
+                amps_tab = np.empty((n_own, n_waves), dtype=np.float32)
+                frac_tab = np.empty(n_own, dtype=np.float32)
+                for ci, flat_id in enumerate(uniq_owners):
+                    oy = int(flat_id // (nx * nz))
+                    rem = int(flat_id - oy * (nx * nz))
+                    ox = rem // nz
+                    oz = rem - ox * nz
+                    v_c, a_c, fr_c = _get_cell_data(oy, ox, oz)
+                    vecs_tab[ci] = v_c
+                    amps_tab[ci] = a_c
+                    frac_tab[ci] = fr_c
+
+                vecs_g = cp.asarray(vecs_tab)
+                amps_g = cp.asarray(amps_tab)
+                frac_g = cp.asarray(frac_tab)
+                cos_p_g = cp.asarray(cos_p)
+                sin_p_g = cp.asarray(sin_p)
+
+                corners = [
+                    (dx0, dy0, dz0, wx0_a * wy0_a * wz0_a),
+                    (dx0, dy0, dz1, wx0_a * wy0_a * wz1_a),
+                    (dx0, dy1, dz0, wx0_a * wy1_a * wz0_a),
+                    (dx0, dy1, dz1, wx0_a * wy1_a * wz1_a),
+                    (dx1, dy0, dz0, wx1_a * wy0_a * wz0_a),
+                    (dx1, dy0, dz1, wx1_a * wy0_a * wz1_a),
+                    (dx1, dy1, dz0, wx1_a * wy1_a * wz0_a),
+                    (dx1, dy1, dz1, wx1_a * wy1_a * wz1_a),
+                ]
+                n_act = act_i.size
+                pts_all = np.column_stack([px_a, py_a, pz_a]).astype(np.float32)
+                vals_all = np.empty(n_act, dtype=np.float32)
+                batch = 16384
+                for s0 in range(0, n_act, batch):
+                    s1 = min(s0 + batch, n_act)
+                    b_n = s1 - s0
+                    pts_g = cp.asarray(pts_all[s0:s1])
+                    C_g = cp.zeros((b_n, n_waves), dtype=cp.float32)
+                    S_g = cp.zeros((b_n, n_waves), dtype=cp.float32)
+                    fr_g = cp.zeros(b_n, dtype=cp.float32)
+                    for cx_c, cy_c, cz_c, w_c in corners:
+                        cid = cp.asarray(compact_map[cy_c[s0:s1], cx_c[s0:s1], cz_c[s0:s1]])
+                        wg = cp.asarray(w_c[s0:s1])
+                        fr_g += wg * frac_g[cid]
+                        vc = vecs_g[cid]                                 # (b_n, n_waves, 3)
+                        th = cp.einsum("bi,bwi->bw", pts_g, vc) * kappa
+                        wa = wg[:, None] * amps_g[cid]
+                        C_g += wa * cp.cos(th)
+                        S_g += wa * cp.sin(th)
+                    phi_raw_g = C_g @ cos_p_g - S_g @ sin_p_g
+                    var_g = cp.sum(C_g * C_g + S_g * S_g, axis=1)
+                    phi_np = cp.asnumpy((phi_raw_g * sqrt2) / cp.sqrt(cp.maximum(var_g, cp.float32(1e-8))))
+                    fr_np = np.clip(cp.asnumpy(fr_g), np.float32(1e-5), np.float32(1.0 - 1e-5))
+                    cut_np = (sqrt2 * special.erfinv(2.0 * fr_np - 1.0)).astype(np.float32)
+                    vals_all[s0:s1] = phi_np - cut_np
+                micro_sdf[act_i, act_j, act_k] = vals_all
+            gpu_done = True
+        except Exception as exc:
+            print(f"[grf:gpu] fallback to CPU ({exc})")
+
+    if not gpu_done:
+        for ix0 in range(nx):
+            xs = xr[ix0]
+            if xs.start == xs.stop:
                 continue
-            iy1 = min(iy0 + 1, ny - 1)
-            wy1 = _smoothstep(np.clip(yc[ys] - (iy0 + 0.5), 0.0, 1.0)).astype(np.float32)
-            wy0 = np.float32(1.0) - wy1
-            for iz0 in range(nz):
-                zs = zr[iz0]
-                if zs.start == zs.stop:
+            ix1 = min(ix0 + 1, nx - 1)
+            wx1 = _smoothstep(np.clip(xc[xs] - (ix0 + 0.5), 0.0, 1.0)).astype(np.float32)
+            wx0 = np.float32(1.0) - wx1
+            for iy0 in range(ny):
+                ys = yr[iy0]
+                if ys.start == ys.stop:
                     continue
-                if not macro_band[xs, ys, zs].any():
-                    continue
-                iz1 = min(iz0 + 1, nz - 1)
-                wz1 = _smoothstep(np.clip(zc[zs] - (iz0 + 0.5), 0.0, 1.0)).astype(np.float32)
-                wz0 = np.float32(1.0) - wz1
+                iy1 = min(iy0 + 1, ny - 1)
+                wy1 = _smoothstep(np.clip(yc[ys] - (iy0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                wy0 = np.float32(1.0) - wy1
+                for iz0 in range(nz):
+                    zs = zr[iz0]
+                    if zs.start == zs.stop:
+                        continue
+                    if not macro_band[xs, ys, zs].any():
+                        continue
+                    iz1 = min(iz0 + 1, nz - 1)
+                    wz1 = _smoothstep(np.clip(zc[zs] - (iz0 + 0.5), 0.0, 1.0)).astype(np.float32)
+                    wz0 = np.float32(1.0) - wz1
 
-                gx, gy, gz = np.meshgrid(xc[xs], yc[ys], zc[zs], indexing="ij")
-                pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
-                n_pts = pts.shape[0]
+                    gx, gy, gz = np.meshgrid(xc[xs], yc[ys], zc[zs], indexing="ij")
+                    pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+                    n_pts = pts.shape[0]
 
-                corner_w = {}
-                for cx_i, wx in ((ix0, wx0), (ix1, wx1)):
-                    for cy_i, wy in ((iy0, wy0), (iy1, wy1)):
-                        for cz_i, wz in ((iz0, wz0), (iz1, wz1)):
-                            py = int(nearest[0, cy_i, cx_i, cz_i])
-                            px = int(nearest[1, cy_i, cx_i, cz_i])
-                            pz = int(nearest[2, cy_i, cx_i, cz_i])
-                            w3 = (wx[:, None, None] * wy[None, :, None] * wz[None, None, :]).ravel()
-                            key = (py, px, pz)
-                            if key in corner_w:
-                                corner_w[key] = corner_w[key] + w3
-                            else:
-                                corner_w[key] = w3
+                    corner_w = {}
+                    for cx_i, wx in ((ix0, wx0), (ix1, wx1)):
+                        for cy_i, wy in ((iy0, wy0), (iy1, wy1)):
+                            for cz_i, wz in ((iz0, wz0), (iz1, wz1)):
+                                py = int(nearest[0, cy_i, cx_i, cz_i])
+                                px = int(nearest[1, cy_i, cx_i, cz_i])
+                                pz = int(nearest[2, cy_i, cx_i, cz_i])
+                                w3 = (wx[:, None, None] * wy[None, :, None] * wz[None, None, :]).ravel()
+                                key = (py, px, pz)
+                                if key in corner_w:
+                                    corner_w[key] = corner_w[key] + w3
+                                else:
+                                    corner_w[key] = w3
 
-                if len(corner_w) == 1:
-                    key = next(iter(corner_w.keys()))
-                    vecs, amps, fr = _get_cell_data(*key)
-                    cut = np.float32(math.sqrt(2.0) * special.erfinv(2.0 * fr - 1.0))
-                    ang = (pts @ vecs.T) * kappa + phases[None, :]
-                    np.cos(ang, out=ang)
-                    phi = (ang @ amps).astype(np.float32) * sqrt2
-                    vals = phi - cut
-                else:
-                    C = np.zeros((n_pts, n_waves), dtype=np.float32)
-                    S = np.zeros((n_pts, n_waves), dtype=np.float32)
-                    fr_pts = np.zeros(n_pts, dtype=np.float32)
-                    for key, w_k in corner_w.items():
+                    if len(corner_w) == 1:
+                        key = next(iter(corner_w.keys()))
                         vecs, amps, fr = _get_cell_data(*key)
-                        fr_pts += w_k * np.float32(fr)
-                        th = (pts @ vecs.T) * kappa
-                        wa = w_k[:, None] * amps[None, :]
-                        C += wa * np.cos(th)
-                        S += wa * np.sin(th)
-                    phi_raw = C @ cos_p - S @ sin_p
-                    var = np.sum(C * C + S * S, axis=1)
-                    phi = phi_raw / np.sqrt(np.maximum(var, np.float32(1e-8)))
-                    fr_c = np.clip(fr_pts, np.float32(1e-5), np.float32(1.0 - 1e-5))
-                    cut = (np.float32(math.sqrt(2.0)) * special.erfinv(2.0 * fr_c - 1.0)).astype(np.float32)
-                    vals = phi - cut
+                        cut = np.float32(math.sqrt(2.0) * special.erfinv(2.0 * fr - 1.0))
+                        ang = (pts @ vecs.T) * kappa + phases[None, :]
+                        np.cos(ang, out=ang)
+                        phi = (ang @ amps).astype(np.float32) * sqrt2
+                        vals = phi - cut
+                    else:
+                        C = np.zeros((n_pts, n_waves), dtype=np.float32)
+                        S = np.zeros((n_pts, n_waves), dtype=np.float32)
+                        fr_pts = np.zeros(n_pts, dtype=np.float32)
+                        for key, w_k in corner_w.items():
+                            vecs, amps, fr = _get_cell_data(*key)
+                            fr_pts += w_k * np.float32(fr)
+                            th = (pts @ vecs.T) * kappa
+                            wa = w_k[:, None] * amps[None, :]
+                            C += wa * np.cos(th)
+                            S += wa * np.sin(th)
+                        phi_raw = C @ cos_p - S @ sin_p
+                        var = np.sum(C * C + S * S, axis=1)
+                        # Exact N(0,1) normalization: Var(C cos p - S sin p) = 0.5 * sum(C^2+S^2)
+                        phi = (phi_raw * sqrt2) / np.sqrt(np.maximum(var, np.float32(1e-8)))
+                        fr_c = np.clip(fr_pts, np.float32(1e-5), np.float32(1.0 - 1e-5))
+                        cut = (np.float32(math.sqrt(2.0)) * special.erfinv(2.0 * fr_c - 1.0)).astype(np.float32)
+                        vals = phi - cut
 
-                micro_sdf[xs, ys, zs] = vals.reshape((gx.shape[0], gx.shape[1], gx.shape[2]))
+                    micro_sdf[xs, ys, zs] = vals.reshape((gx.shape[0], gx.shape[1], gx.shape[2]))
 
     # Intersection: solid where both macro_sdf <= 0 and micro_sdf <= 0
     comb = np.maximum(macro_sdf, micro_sdf)

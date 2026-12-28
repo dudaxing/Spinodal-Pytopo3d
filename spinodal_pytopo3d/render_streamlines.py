@@ -275,12 +275,24 @@ def main():
                    help="mirror a half-y symmetry result into full width for presentation")
     p.add_argument("--mirror-x", action="store_true",
                    help="mirror a half-x symmetry result across x=0 into full span (e.g. MBB beam)")
+    p.add_argument("--axis-mode", choices=["auto", "stiff", "lamellar-normal"], default="auto",
+                   help="orientation axis for continuous .npz ('auto'=dominant stiffness axis, 'lamellar-normal'=softest/normal axis)")
     p.add_argument("--interactive", action="store_true")
     args = p.parse_args()
 
     d = np.load(args.npz)
     nx, ny, nz = int(d["nelx"]), int(d["nely"]), int(d["nelz"])
-    axis = sm.stiff_axis(d["alpha"], d["beta"], d["gamma"])  # (nele,3) flat F
+    U = sm.euler_to_rot3(d["alpha"], d["beta"], d["gamma"])  # (nele, 3, 3)
+    has_thetas = all(k in d.files for k in ("theta1", "theta2", "theta3"))
+    if has_thetas and args.axis_mode != "stiff":
+        th = np.column_stack([d["theta1"].ravel(), d["theta2"].ravel(), d["theta3"].ravel()])
+        # Smallest cone angle -> stiffest axis (columns along axis with smallest theta);
+        # Largest cone angle -> lamellar normal (softest across-plate normal)
+        ax_idx = np.argmax(th, axis=1) if args.axis_mode == "lamellar-normal" else np.argmin(th, axis=1)
+        axis = U[np.arange(U.shape[0]), :, ax_idx]
+        print(f"[continuous] extracted '{args.axis_mode}' local material axis from (theta1,theta2,theta3)")
+    else:
+        axis = U[:, :, 2]  # columnar stiff axis U[:,2]
     rho_bar = d["rho_bar"]
     frac = d["Frac"]
     if args.mirror_y:

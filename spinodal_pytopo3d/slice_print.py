@@ -35,6 +35,7 @@ from spinodal_pytopo3d.render_spinodal import (
     load_npz_fields,
     m_from_gamma,
     make_axis_coords,
+    mirror_fields_x,
     mirror_fields_y,
     nearest_material_index_map,
     owner_indices,
@@ -213,6 +214,8 @@ def main():
                    help="cleanup-resolution samples/cell for the 3D connectivity pass")
     p.add_argument("--mirror-y", action="store_true",
                    help="mirror a half-y symmetry result into full width before slicing")
+    p.add_argument("--mirror-x", action="store_true",
+                   help="mirror a half-x symmetry result across x=0 into full span before slicing")
     p.add_argument("--no-blend", action="store_true",
                    help="use legacy piecewise-constant per-cell GRF instead of seamless blending")
     args = p.parse_args()
@@ -222,6 +225,10 @@ def main():
         fields = mirror_fields_y(fields)
         ny *= 2
         print(f"mirrored half-y result for slicing: {nx}x{ny}x{nz}")
+    if args.mirror_x:
+        fields = mirror_fields_x(fields)
+        nx *= 2
+        print(f"mirrored half-x result for slicing: {nx}x{ny}x{nz}")
     mask = fields["rho_bar"] >= args.threshold
     nearest = nearest_material_index_map(mask)
 

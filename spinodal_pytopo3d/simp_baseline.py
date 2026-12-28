@@ -35,8 +35,11 @@ def isotropic_unit_KE(nu: float = 0.3, h: float = 1.0) -> np.ndarray:
 
 def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
                 maxiter=300, tol=1e-3, move=0.2, Emin=1e-9, E0=1.0, nu=0.3,
-                use_pardiso=True, verbose=True):
-    """Standard SIMP+OC. Returns (xPhys, compliance)."""
+                use_pardiso=True, use_gpu=False, cg_tol=1e-8, verbose=True):
+    """Standard SIMP+OC with vectorized bincount assembly and optional GPU CG.
+
+    Returns (xPhys, compliance).
+    """
     nele = nelx * nely * nelz
     ndof = 3 * (nelx + 1) * (nely + 1) * (nelz + 1)
     KE = isotropic_unit_KE(nu)
@@ -56,7 +59,25 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
     Kff = sp.csr_matrix((np.zeros(len(i_u)), (i_u, j_u)), shape=(nfree, nfree))
     Kff.sort_indices()
 
-    if use_pardiso:
+    gpu_fea = None
+    if use_gpu:
+        try:
+            from spinodal_pytopo3d.spinodal_fea import SpinodalFEA
+            gpu_fea = SpinodalFEA(
+                nelx, nely, nelz, F, freedofs0, H, Hs,
+                use_pardiso=False, use_gpu=True, cg_tol=cg_tol,
+            )
+            if not gpu_fea._gpu:
+                gpu_fea = None
+        except Exception:
+            gpu_fea = None
+
+    if gpu_fea is not None:
+        name = gpu_fea.solver_name
+        def solver(mat, rhs):
+            gpu_fea.Kff.data[:] = mat.data
+            return gpu_fea._solve_free_gpu(rhs)
+    elif use_pardiso:
         try:
             import pypardiso
             solver, name = pypardiso.spsolve, "PyPardiso (multi-core)"
@@ -75,9 +96,8 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
 
     for it in range(maxiter):
         stiff = Emin + xPhys ** penal * (E0 - Emin)
-        elem_vals = np.kron(stiff, KE_flat)
-        Kff.data[:] = 0.0
-        np.add.at(Kff.data, dup_r, elem_vals[active])
+        elem_vals = (stiff[:, None] * KE_flat[None, :]).ravel()
+        Kff.data[:] = np.bincount(dup_r, weights=elem_vals[active], minlength=Kff.data.size)
         U = np.zeros(ndof)
         U[freedofs0] = solver(Kff, F[freedofs0])
 

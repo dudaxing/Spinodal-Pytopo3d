@@ -121,6 +121,29 @@ def run(args):
     else:
         raise ValueError(f"Unsupported problem: {args.problem}")
 
+    passive_z = None
+    passive_void = None
+    passive_frac_value = None
+    custom_weights = None
+    if args.domain_config:
+        from spinodal_pytopo3d.design_domain import load_domain_config
+        dcfg = load_domain_config(args.domain_config, nelx=nx, nely=ny, nelz=nz)
+        if dcfg["passive_void"].any():
+            passive_void = dcfg["passive_void"]
+            print(f"[domain] passive_void obstacle elements = {int(passive_void.sum())} "
+                  f"({100.0 * passive_void.mean():.1f}%)", flush=True)
+        if dcfg["passive_solid"].any():
+            passive_z = dcfg["passive_solid"]
+            passive_frac_value = dcfg["passive_frac_value"]
+            print(f"[domain] passive_solid elements = {int(passive_z.sum())}", flush=True)
+        if dcfg["has_custom_bc"]:
+            F = dcfg["F"]
+            free = dcfg["freedofs0"]
+            custom_weights = dcfg["load_weights"]
+            sym = "custom"
+            mirror_x0, mirror_y0 = False, False
+            print(f"[domain] loaded custom supports/loads from {args.domain_config}", flush=True)
+
     if args.fig5:
         rmin = nx / 36.0
         p_steps = (1.0, 1.5, 2.0, 2.5, 3.0)
@@ -139,6 +162,9 @@ def run(args):
             beta0=1.0, beta_add=0.0, beta_growth=1.65, beta_period=beta_period, beta_max=25.0,
             angle_subiters=args.angle_subiters if args.angle_subiters is not None else 20,
             angle_period=25, angle_phase_iter=sum(p_iters),
+            orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
+            passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
+            max_stress=args.max_stress, stress_pnorm=args.stress_pnorm, stress_relax_q=args.stress_q,
             max_iter=args.maxiter, verbose=True, log_every=20,
         )
     else:
@@ -158,6 +184,9 @@ def run(args):
             penal_steps=p_steps, penal_iters=p_iters,
             beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
             angle_subiters=10, angle_period=25, angle_phase_iter=sum(p_iters),
+            orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
+            passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
+            max_stress=args.max_stress, stress_pnorm=args.stress_pnorm, stress_relax_q=args.stress_q,
             max_iter=args.maxiter, verbose=True, log_every=20,
         )
 
@@ -168,6 +197,8 @@ def run(args):
         use_pardiso=not args.no_pardiso,
         use_gpu=args.use_gpu,
         cg_tol=args.cg_tol,
+        gpu_precond=args.gpu_precond,
+        load_weights=custom_weights,
     )
     if fea.n_lc > 1:
         from spinodal_pytopo3d.spinodal_fea import SpinodalParams
@@ -183,6 +214,7 @@ def run(args):
     else:
         t0 = time.perf_counter()
         print("=" * 64, "\n[baseline] Solid-isotropic SIMP (rho=1, E=1, MMA)\n", "=" * 64, sep="")
+        fea.reset_gpu_warmstart()
         res0 = optimize_solid_baseline_mma(fea, ContinuousOptOptions(**base_kw))
         f0 = res0["c"]
         print(f"[baseline] f0={f0:.6e} | vol={res0['vol']:.5f} | "
@@ -197,12 +229,21 @@ def run(args):
     for mode in modes:
         t0 = time.perf_counter()
         print("=" * 64, f"\n[run] mode = {mode}\n", "=" * 64, sep="")
+        fea.reset_gpu_warmstart()
+        ckpt_path = (os.path.join(args.checkpoint_dir, f"{args.problem}_{mode}{args.tag}.ckpt")
+                     if args.checkpoint_dir else None)
         if mode == "continuous":
-            opt = ContinuousOptOptions(**base_kw, optimize_thetas=True,
-                                       init_thetas=(45.0, 45.0, 45.0))
+            opt = ContinuousOptOptions(
+                **base_kw, optimize_thetas=True, init_thetas=(45.0, 45.0, 45.0),
+                checkpoint_path=ckpt_path, checkpoint_every=args.checkpoint_every,
+                resume=args.resume,
+            )
         else:
-            opt = ContinuousOptOptions(**base_kw, optimize_thetas=False,
-                                       init_thetas=CLASS_THETAS[mode])
+            opt = ContinuousOptOptions(
+                **base_kw, optimize_thetas=False, init_thetas=CLASS_THETAS[mode],
+                checkpoint_path=ckpt_path, checkpoint_every=args.checkpoint_every,
+                resume=args.resume,
+            )
         res = optimize_continuous(fea, opt)
         f = res["c"]
         ratio = f / f0
@@ -261,6 +302,7 @@ def run(args):
             verts, faces, _, mstats, (comb, _, _, _) = build_continuous_spinodoid_surface(
                 fields, spc=args.spc, m=args.m_wave, n_waves=192, seed=42,
                 mirror_y=mirror_y0, mirror_x=mirror_x0, declutter=True, return_volume=True,
+                use_gpu=args.use_gpu,
             )
             if args.save_stl:
                 stl_path = os.path.join(out_dir, f"{args.problem}_{mode}{args.tag}.stl")
@@ -299,14 +341,28 @@ def build_argparser():
     p.add_argument("--move-theta", type=float, default=8.0, help="deg/iter move limit for theta_k")
     p.add_argument("--fixed-density", action="store_true", help="pin Frac=rho_min (shell mode)")
     p.add_argument("--fig5", action="store_true",
-                   help="faithful Adv.Mater.2022 Fig.5 schedule (rmin=nelx/36, p=[1..3] over [150,100,100,50,50], additive beta->25)")
+                   help="Adv.Mater.2022 Fig.5 setup (rmin=nelx/36, proportional p=[1..3] continuation, multiplicative beta->25)")
     p.add_argument("--no-filter-theta", action="store_true")
     p.add_argument("--surrogate", default=None)
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--no-pardiso", action="store_true")
     p.add_argument("--use-gpu", action="store_true")
+    p.add_argument("--gpu-precond", choices=["block_jacobi", "jacobi"], default="block_jacobi")
     p.add_argument("--cg-tol", type=float, default=1e-8, help="GPU CG relative residual tolerance")
+    p.add_argument("--checkpoint-dir", default=None, help="directory for periodic checkpoints")
+    p.add_argument("--checkpoint-every", type=int, default=20, help="iterations between checkpoint saves")
+    p.add_argument("--resume", action="store_true", help="resume from existing checkpoints in --checkpoint-dir")
     p.add_argument("--angle-subiters", type=int, default=None, help="override periodic SO(3) sub-iterations")
+    p.add_argument("--orient-reg", type=float, default=0.0,
+                   help="nematic SO(3) spatial orientation smoothness regularization weight (0=off)")
+    p.add_argument("--orient-momentum", type=float, default=0.0,
+                   help="Riemannian heavy-ball momentum for SO(3) updates in [0, 0.95)")
+    p.add_argument("--domain-config", default=None,
+                   help="JSON general-domain config (passive_void obstacles, passive_solid, custom BCs)")
+    p.add_argument("--max-stress", type=float, default=None,
+                   help="enable 2nd MMA inequality constraint on p-norm relaxed Von Mises stress")
+    p.add_argument("--stress-pnorm", type=float, default=8.0, help="p-norm exponent for stress aggregation")
+    p.add_argument("--stress-q", type=float, default=0.5, help="qp stress relaxation exponent")
     p.add_argument("--save-stl", action="store_true", help="export printable binary STL of continuous design")
     p.add_argument("--slice-dir", default=None, help="directory to write 1-bit PNG print slices")
     p.add_argument("--spc", type=int, default=5, help="samples per coarse cell for STL/slice embedding")
