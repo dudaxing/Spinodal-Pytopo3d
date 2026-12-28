@@ -105,16 +105,16 @@ def _subsolv(
             GG = P / ux2[None, :] - Q / xl2[None, :]
             dpsidx = plam / ux2 - qlam / xl2
 
-            xa_d = np.maximum(x - alfa, 1e-15)
-            bx_d = np.maximum(beta - x, 1e-15)
-            y_d = np.maximum(y, 1e-15)
-            z_d = max(z, 1e-15)
-            lam_d = np.maximum(lam, 1e-15)
-            xsi_d = np.maximum(xsi, 1e-15)
-            eta_d = np.maximum(eta, 1e-15)
-            mu_d = np.maximum(mu, 1e-15)
-            zet_d = max(zet, 1e-15)
-            s_d = np.maximum(s, 1e-15)
+            xa_d = np.maximum(x - alfa, 1e-300)
+            bx_d = np.maximum(beta - x, 1e-300)
+            y_d = np.maximum(y, 1e-300)
+            z_d = max(z, 1e-300)
+            lam_d = np.maximum(lam, 1e-300)
+            xsi_d = np.maximum(xsi, 1e-300)
+            eta_d = np.maximum(eta, 1e-300)
+            mu_d = np.maximum(mu, 1e-300)
+            zet_d = max(zet, 1e-300)
+            s_d = np.maximum(s, 1e-300)
 
             delx = dpsidx - epsi / xa_d + epsi / bx_d
             dely = c + d * y - lam - epsi / y_d

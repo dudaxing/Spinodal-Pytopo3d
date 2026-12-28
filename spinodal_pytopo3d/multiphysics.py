@@ -668,13 +668,25 @@ def optimize_thermo_mechanical(
                 print(f"[TM] Converged at it {it} (change={change:.2e}, beta={params.beta:.1f}).")
             break
 
+    # Re-evaluate at the final updated design so returned fields match (z, Frac, t, U_rot)
+    if c_m0 is None:
+        o0 = tm_fea.analyze_coupled(z, Frac, t1, t2, t3, params, U_rot, w_mech, w_th, 1.0, 1.0, opt.filter_theta)
+        c_m0 = max(abs(o0["c_mech"]), 1e-12)
+        c_t0 = max(abs(o0["c_th"]), 1e-12)
+    last = tm_fea.analyze_coupled(
+        z, Frac, t1, t2, t3, params, U_rot,
+        w_mech=w_mech, w_th=w_th, c_m0=c_m0, c_t0=c_t0, filter_theta=opt.filter_theta,
+    )
+
     alpha, beta, gamma = sm.rot3_to_euler(U_rot)
     return dict(
-        z=z, Frac=Frac, theta1=last["theta1_phys"], theta2=last["theta2_phys"], theta3=last["theta3_phys"],
+        z=z, Frac=Frac,
+        theta1_raw=t1, theta2_raw=t2, theta3_raw=t3,
+        theta1=last["theta1_phys"], theta2=last["theta2_phys"], theta3=last["theta3_phys"],
         alpha=alpha, beta=beta, gamma=gamma, U_rot=U_rot,
         J=last["J"], c_mech=last["c_mech"], c_th=last["c_th"],
         c_m0=c_m0, c_t0=c_t0, vol=last["vol"], rho_bar=last["rho_bar"],
-        T=last["T"], V=last["V"], history=hist,
+        T=last["T"], V=last["V"], history=hist, params=params,
     )
 
 

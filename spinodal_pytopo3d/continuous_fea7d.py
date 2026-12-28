@@ -35,6 +35,7 @@ class ContinuousSpinodoidFEA7D(ContinuousSpinodoidFEA):
     material_model = "7d"
 
     def __init__(self, *args, surrogate7d: Optional[SpinodoidSurrogate7D | str | Path] = None, **kwargs):
+        kwargs.setdefault("surrogate", False)
         super().__init__(*args, **kwargs)
         if surrogate7d is None:
             surrogate7d = DEFAULT_SURROGATE7D_PATH
@@ -146,14 +147,43 @@ class ContinuousSpinodoidFEA7D(ContinuousSpinodoidFEA):
         return res
 
 
-def evaluate_design_compliance(fea: ContinuousSpinodoidFEA, npz_path: str | Path,
-                               params: Optional[SpinodalParams] = None) -> float:
+def evaluate_design_compliance(
+    fea: ContinuousSpinodoidFEA,
+    npz_path: str | Path,
+    params: Optional[SpinodalParams] = None,
+    filter_theta: Optional[bool] = None,
+) -> float:
     """Re-evaluate a saved continuous design's compliance with ANOTHER material model
-    (cross-evaluation 4D <-> 7D) at the design's final projection (beta=25, p=3)."""
+    (cross-evaluation 4D <-> 7D) at the design's saved final projection parameters."""
     from . import spinodal_material as sm
-    d = np.load(npz_path)
-    params = params or SpinodalParams(penal=3.0, beta=25.0, eta=0.5, Emin=1e-4)
-    U = sm.euler_to_rot3(d["alpha"], d["beta"], d["gamma"])
-    out = fea.analyze_continuous(d["z"], d["Frac"], d["theta1_raw"], d["theta2_raw"], d["theta3_raw"],
-                                 params, U, filter_theta=True)
+    with np.load(npz_path) as d:
+        if params is None:
+            hp = d["history_penal"] if "history_penal" in d.files else np.array([])
+            hb = d["history_beta"] if "history_beta" in d.files else np.array([])
+            penal = float(hp[-1]) if hp.size > 0 else 3.0
+            beta = float(hb[-1]) if hb.size > 0 else 25.0
+            params = SpinodalParams(penal=penal, beta=beta, eta=0.5, Emin=1e-4)
+        if filter_theta is None:
+            filter_theta = bool(d["filter_theta"]) if "filter_theta" in d.files else True
+        U = sm.euler_to_rot3(d["alpha"], d["beta"], d["gamma"])
+        z = np.array(d["z"], copy=True)
+        Frac = np.array(d["Frac"], copy=True)
+        t1 = np.array(d["theta1_raw"], copy=True)
+        t2 = np.array(d["theta2_raw"], copy=True)
+        t3 = np.array(d["theta3_raw"], copy=True)
+        has_pv = bool(d["has_passive_void"]) if "has_passive_void" in d.files else False
+        pv = np.asarray(d["passive_void"], dtype=bool).ravel() if "passive_void" in d.files else None
+    prev_void = getattr(fea, "_void_mask", None)
+    prev_void_copy = None if prev_void is None else prev_void.copy()
+    if pv is None and has_pv and prev_void_copy is None:
+        raise ValueError(
+            f"Saved design {npz_path} has passive_void=True but no 'passive_void' mask array; "
+            "call fea.set_passive_void(...) before calling evaluate_design_compliance."
+        )
+    try:
+        if pv is not None:
+            fea.set_passive_void(pv if pv.any() else None)
+        out = fea.analyze_continuous(z, Frac, t1, t2, t3, params, U, filter_theta=filter_theta)
+    finally:
+        fea.set_passive_void(prev_void_copy)
     return float(out["c"])

@@ -79,12 +79,23 @@ def morphology_breakdown(t1: np.ndarray, t2: np.ndarray, t3: np.ndarray,
     )
 
 
-def anisotropy_index_from_CH(CH: np.ndarray) -> np.ndarray:
-    """Per-element principal Young's modulus anisotropy ratio E_max / E_min (>= 1)."""
-    # Invert normal 3x3 block C_norm -> S_norm; E_i = 1 / S_ii
-    Cn = CH[:, :3, :3]
-    Sn = np.linalg.inv(Cn)
-    E = 1.0 / np.maximum(np.diagonal(Sn, axis1=1, axis2=2), 1e-12)
+def anisotropy_index_from_CH(
+    CH: np.ndarray, U_rot: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Per-element principal Young's modulus anisotropy ratio E_max / E_min (>= 1).
+
+    When ``U_rot`` is provided (e.g. for 7D global-frame tensors), rotates
+    ``CH`` back into each element's local material frame via ``N(U^T)`` before
+    inverting the full 6x6 stiffness tensor so normal-shear coupling is handled
+    accurately.
+    """
+    C_use = np.asarray(CH, dtype=np.float64)
+    if U_rot is not None:
+        U_inv = np.asarray(U_rot, dtype=np.float64).reshape(-1, 3, 3).transpose(0, 2, 1)
+        N_inv = sm.rotation_voigt_from_U(U_inv)[0]
+        C_use = np.einsum("eki,ekl,elj->eij", N_inv, C_use, N_inv, optimize=True)
+    S = np.linalg.inv(C_use)
+    E = 1.0 / np.maximum(np.diagonal(S[:, :3, :3], axis1=1, axis2=2), 1e-12)
     return np.max(E, axis=1) / np.maximum(np.min(E, axis=1), 1e-12)
 
 
@@ -103,7 +114,7 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
         freedofs0: np.ndarray,
         H,
         Hs: np.ndarray,
-        surrogate: Optional[SpinodoidSurrogate | str | Path] = None,
+        surrogate: Optional[SpinodoidSurrogate | str | Path | bool] = None,
         h: float = 1.0,
         use_pardiso: bool = True,
         use_gpu: bool = False,
@@ -137,7 +148,9 @@ class ContinuousSpinodoidFEA(SpinodalFEA):
             use_pardiso=use_pardiso, use_gpu=use_gpu, cg_tol=cg_tol,
             gpu_precond=gpu_precond,
         )
-        if surrogate is None:
+        if surrogate is False:
+            self.surrogate = None
+        elif surrogate is None:
             self.surrogate = SpinodoidSurrogate.load(DEFAULT_SURROGATE_PATH)
         elif isinstance(surrogate, (str, Path)):
             self.surrogate = SpinodoidSurrogate.load(surrogate)
@@ -592,6 +605,7 @@ def optimize_solid_baseline_mma(fea: ContinuousSpinodoidFEA, opt: ContinuousOptO
                        out["dvol_dz"][None, :] * v_scale)
         cont_iters += 1
         last = out
+    last = fea.analyze_solid_isotropic(z, params)
     return dict(z=z, c=last["c"], vol=last["vol"], rho_bar=last["rho_bar"])
 
 
@@ -691,7 +705,8 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         cont_done = bool(ck["cont_done"])
         beta_start = ck["beta_start"]
         obj0 = ck["obj0"]
-        hist = {k: list(v) for k, v in ck["hist"].items()}
+        for k, v in ck["hist"].items():
+            hist[k] = list(v)
         if ck.get("mma_state") is not None:
             mma.load_state_dict(ck["mma_state"])
         if ck.get("so3_state") is not None:
@@ -762,6 +777,7 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
 
         z_old, f_old = z.copy(), Frac.copy()
         t_old = np.column_stack([t1, t2, t3])
+        U_old = U_rot.copy()
 
         # --- MMA update on [z, Frac, t1/90, t2/90, t3/90] ---
         f0_scale = 10.0 / obj0
@@ -844,7 +860,10 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         mb = morphology_breakdown(
             out["theta1_phys"], out["theta2_phys"], out["theta3_phys"], mask=solid
         )
-        aniso = anisotropy_index_from_CH(out["CH"][solid])
+        aniso = anisotropy_index_from_CH(
+            out["CH"][solid],
+            U_rot=U_old[solid] if getattr(fea, "material_model", "4d") == "7d" else None,
+        )
         tsort = np.sort(np.column_stack([
             out["theta1_phys"][solid], out["theta2_phys"][solid], out["theta3_phys"][solid]
         ]), axis=1)
@@ -887,10 +906,10 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         if opt.checkpoint_path and opt.max_iter > start_it:
             _save_ckpt(opt.max_iter - 1)
 
-    if last is None:
-        last = fea.analyze_continuous(
-            z, Frac, t1, t2, t3, params, U_rot, filter_theta=opt.filter_theta
-        )
+    # Re-evaluate at the final updated design so returned fields match (z, Frac, t, U_rot)
+    last = fea.analyze_continuous(
+        z, Frac, t1, t2, t3, params, U_rot, filter_theta=opt.filter_theta
+    )
 
     alpha, beta, gamma = sm.rot3_to_euler(U_rot)
     return dict(

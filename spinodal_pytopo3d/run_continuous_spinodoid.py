@@ -187,7 +187,8 @@ def run(args):
             move_angle=0.25, Emin=1e-4,
             penal_steps=p_steps, penal_iters=p_iters,
             beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
-            angle_subiters=10, angle_period=25, angle_phase_iter=sum(p_iters),
+            angle_subiters=args.angle_subiters if args.angle_subiters is not None else 10,
+            angle_period=25, angle_phase_iter=sum(p_iters),
             orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
             passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
             max_stress=args.max_stress, stress_pnorm=args.stress_pnorm, stress_relax_q=args.stress_q,
@@ -196,7 +197,6 @@ def run(args):
 
     H, Hs = build_filter_fast(nx, ny, nz, rmin, mirror_y0=mirror_y0, mirror_x0=mirror_x0)
     fea_kwargs = dict(
-        surrogate=args.surrogate or DEFAULT_SURROGATE_PATH,
         use_pardiso=not args.no_pardiso,
         use_gpu=args.use_gpu,
         cg_tol=args.cg_tol,
@@ -210,7 +210,11 @@ def run(args):
         fea = ContinuousSpinodoidFEA7D(nx, ny, nz, F, free, H, Hs, surrogate7d=s7_path, **fea_kwargs)
         print(f"[cont] material model: 7D rotated-RVE surrogate ({s7_path})", flush=True)
     else:
-        fea = ContinuousSpinodoidFEA(nx, ny, nz, F, free, H, Hs, **fea_kwargs)
+        fea = ContinuousSpinodoidFEA(
+            nx, ny, nz, F, free, H, Hs,
+            surrogate=args.surrogate or DEFAULT_SURROGATE_PATH,
+            **fea_kwargs,
+        )
     material_model = "7d" if args.surrogate7d else "4d"
     if fea.n_lc > 1 and custom_weights is None:
         from spinodal_pytopo3d.spinodal_fea import SpinodalParams
@@ -265,7 +269,13 @@ def run(args):
         fs_sol = _frac_summary(res["Frac"], mask=solid)
         mnd = _grayness_mnd(res["rho_bar"])
         mb = morphology_breakdown(res["theta1"], res["theta2"], res["theta3"], mask=solid)
-        aniso = float(np.mean(anisotropy_index_from_CH(res["CH"][solid]))) if np.any(solid) else 1.0
+        aniso = (
+            float(np.mean(anisotropy_index_from_CH(
+                res["CH"][solid],
+                U_rot=res["U_rot"][solid] if material_model == "7d" else None,
+            )))
+            if np.any(solid) else 1.0
+        )
 
         print(f"\n[{mode}] f={f:.6e} | f/f0={ratio:.4f} | vol={res['vol']:.5f} | "
               f"M_nd={100*mnd:.2f}% | Emax/Emin={aniso:.2f} | ({time.perf_counter()-t0:.1f}s)")
@@ -304,6 +314,11 @@ def run(args):
             grayness_mnd=float(mnd),
             solid_count=int(solid.sum()),
             has_passive_void=bool(passive_void is not None and passive_void.any()),
+            passive_void=(
+                np.asarray(passive_void, dtype=bool)
+                if passive_void is not None else np.zeros(fea.nele, dtype=bool)
+            ),
+            filter_theta=bool(opt.filter_theta),
             symmetry=np.array(sym),
             problem=np.array(args.problem),
             load=np.array(load_kind),

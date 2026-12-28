@@ -902,11 +902,11 @@ def optimize(fea: SpinodalFEA, opt: OptOptions):
         if opt.checkpoint_path and opt.max_iter > start_it:
             _save_ckpt(opt.max_iter - 1)
 
-    if last is None:
-        if use_so3:
-            last = fea.analyze(z, Frac, None, None, None, params, U_rot=U_rot)
-        else:
-            last = fea.analyze(z, Frac, alpha, beta, gamma, params)
+    # Re-evaluate at the final updated design so returned fields match (z, Frac, orientation)
+    if use_so3:
+        last = fea.analyze(z, Frac, None, None, None, params, U_rot=U_rot)
+    else:
+        last = fea.analyze(z, Frac, alpha, beta, gamma, params)
 
     if use_so3:
         alpha, beta, gamma = sm.rot3_to_euler(U_rot)

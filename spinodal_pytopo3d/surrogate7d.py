@@ -541,22 +541,45 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
     }
     gid = {"train": 1, "test": 2, "test_unrot": 3}
     designs, C_g, done_g = {}, {}, {}
-    for g, (n, reps, gseed, _) in gdef.items():
+    for g, (n, reps, gseed, rotated) in gdef.items():
         pts = [sample_design_7d(i, gseed) for i in range(n)]
         X = np.array([[p[0], *p[1]] for p in pts]) if n else np.zeros((0, 4))
-        Us = np.array([p[2] for p in pts]) if n else np.zeros((0, 3, 3))
+        if rotated:
+            Us = np.array([p[2] for p in pts]) if n else np.zeros((0, 3, 3))
+        else:
+            Us = np.broadcast_to(np.eye(3, dtype=np.float64), (n, 3, 3)).copy()
         designs[g] = (X, Us)
         C_g[g] = np.zeros((n, reps, 6, 6))
         done_g[g] = np.zeros((n, reps), dtype=bool)
+    meta_ckpt = dict(
+        resolution=int(resolution),
+        wavenumber=float(wavenumber),
+        leakage=float(leakage),
+        E_void=float(E_void),
+        seed=int(seed),
+    )
     if ckpt.exists():
-        ck = np.load(ckpt)
-        for g in gdef:
-            if f"C_{g}" in ck.files:
-                Cold, dold = ck[f"C_{g}"], ck[f"done_{g}"]
-                if Cold.shape[1] == C_g[g].shape[1]:
-                    m = min(Cold.shape[0], C_g[g].shape[0])
-                    C_g[g][:m] = Cold[:m]
-                    done_g[g][:m] = dold[:m]
+        with np.load(ckpt) as ck:
+            for k, want in meta_ckpt.items():
+                if k in ck.files:
+                    got = ck[k].item()
+                    mismatch = (
+                        int(got) != want if isinstance(want, int)
+                        else not np.isclose(float(got), want, rtol=1e-12, atol=1e-15)
+                    )
+                    if mismatch:
+                        raise ValueError(
+                            f"Checkpoint {ckpt} parameter mismatch for '{k}': "
+                            f"checkpoint has {got!r}, requested {want!r}. "
+                            "Remove the checkpoint or use a different output path."
+                        )
+            for g in gdef:
+                if f"C_{g}" in ck.files:
+                    Cold, dold = ck[f"C_{g}"], ck[f"done_{g}"]
+                    if Cold.shape[1] == C_g[g].shape[1]:
+                        m = min(Cold.shape[0], C_g[g].shape[0])
+                        C_g[g][:m] = Cold[:m]
+                        done_g[g][:m] = dold[:m]
         print(f"[db7d] resumed " + ", ".join(f"{g}={int(done_g[g].sum())}/{done_g[g].size}"
                                              for g in gdef), flush=True)
 
@@ -578,7 +601,14 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
           f"N={resolution}^3, k={wavenumber}, workers={workers}", flush=True)
 
     def _save_ckpt():
-        np.savez(ckpt, **{f"C_{g}": C_g[g] for g in gdef}, **{f"done_{g}": done_g[g] for g in gdef})
+        tmp = ckpt.with_name(ckpt.stem + ".tmp.npz")
+        np.savez(
+            tmp,
+            **meta_ckpt,
+            **{f"C_{g}": C_g[g] for g in gdef},
+            **{f"done_{g}": done_g[g] for g in gdef},
+        )
+        os.replace(tmp, ckpt)
 
     t0 = time.perf_counter()
     if tasks:
@@ -615,6 +645,8 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
         payload[f"C_{g}_reps"] = C_g[g]
         payload[f"C_{g}"] = C_g[g].mean(axis=1) if C_g[g].shape[0] else C_g[g][:, 0]
     np.savez(out, **payload)
+    if ckpt.exists():
+        ckpt.unlink()
     print(f"[db7d] saved {out} in {time.perf_counter() - t0:.1f}s", flush=True)
     return payload
 
@@ -653,8 +685,13 @@ def train_and_evaluate(db_path: str | Path = DEFAULT_DB7D_PATH,
     Xtr, Utr, Ctr = d["X_train"], d["U_train"], d["C_train"]
     Xte, Ute, Cte, Cte_r = d["X_test"], d["U_test"], d["C_test"], d["C_test_reps"]
     Cun = d["C_test_unrot"]
-    h = Cte_r.shape[1] // 2
-    truth_noise = rel_frob(Cte_r[:, :h].mean(1), Cte_r[:, h:].mean(1)) / 2.0
+    if Cte_r.shape[1] >= 2:
+        h = Cte_r.shape[1] // 2
+        truth_noise = rel_frob(Cte_r[:, :h].mean(1), Cte_r[:, h:].mean(1)) / 2.0
+        truth_noise_mean = float(truth_noise.mean())
+    else:
+        truth_noise = np.full(Cte.shape[0], np.nan, dtype=np.float64)
+        truth_noise_mean = None
 
     sur4 = SpinodoidSurrogate.load(DEFAULT_SURROGATE_PATH)
     C4 = sur4.predict(Xte[:, 0], Xte[:, 1], Xte[:, 2], Xte[:, 3])
@@ -690,7 +727,7 @@ def train_and_evaluate(db_path: str | Path = DEFAULT_DB7D_PATH,
     model.save(out_model)
     report = dict(
         n_train=int(n_full), n_test=int(Xte.shape[0]),
-        truth_noise_mean=float(truth_noise.mean()),
+        truth_noise_mean=truth_noise_mean,
         surrogate7d=dict(mean=float(err_7d.mean()), median=float(np.median(err_7d)),
                          p90=float(np.percentile(err_7d, 90)), max=float(err_7d.max())),
         surrogate4d_rotated=dict(mean=float(err_4d.mean()), median=float(np.median(err_4d)),
@@ -706,8 +743,9 @@ def train_and_evaluate(db_path: str | Path = DEFAULT_DB7D_PATH,
         json.dump(report, f, indent=2)
     np.savez(rd / "test_errors.npz", err_7d=err_7d, err_4d=err_4d, err_oracle=err_oracle,
              truth_noise=truth_noise, eqv=eqv, X_test=Xte)
-    print(f"[s7d] held-out rotated test ({Xte.shape[0]} RVEs, 4-realization truth noise "
-          f"{100*truth_noise.mean():.2f}%):\n"
+    tn_str = f"{100*truth_noise_mean:.2f}%" if truth_noise_mean is not None else "n/a"
+    print(f"[s7d] held-out rotated test ({Xte.shape[0]} RVEs, {Cte_r.shape[1]}-realization truth noise "
+          f"{tn_str}):\n"
           f"      7D surrogate          : {100*err_7d.mean():.2f}% (median {100*np.median(err_7d):.2f}%)\n"
           f"      4D surrogate + N^T C N: {100*err_4d.mean():.2f}% (median {100*np.median(err_4d):.2f}%)\n"
           f"      oracle (homog. C0 rot): {100*err_oracle.mean():.2f}%\n"
