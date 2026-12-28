@@ -66,6 +66,7 @@ def gate1_gpu_resident_fea_and_surrogate():
     if not fea_gpu._gpu:
         print("[gate1] skipped (no CUDA device)")
         return
+    assert not hasattr(fea_gpu, "_H_g"), "Unused _H_g wastes gigabytes of GPU VRAM on large meshes"
 
     rng = np.random.default_rng(11)
     z = rng.uniform(0.25, 0.9, nele)
@@ -243,6 +244,12 @@ def gate5_matrixfree_h8_and_micro_verify():
     rel = abs(c_mf - c_ref) / abs(c_ref)
     print(f"[gate5:mf-exact] {bname} ({it_mf} it): c_mf={c_mf:.8e} vs c_ref={c_ref:.8e} (rel={rel:.2e})")
     assert rel < 1e-9
+
+    # Verify fine edge-load total force is spc-invariant and matches macro edge_load_force
+    F_edge_h, _ = _build_fine_cantilever_bc(6 * 3, 4 * 3, 4 * 3, symmetry="half-y", load_mode="edge", spc=3)
+    F_edge_f, _ = _build_fine_cantilever_bc(6 * 3, 4 * 3, 4 * 3, symmetry="none", load_mode="edge", spc=3)
+    assert abs(float(F_edge_h.sum()) - (-4.5)) < 1e-12, f"half-y edge force mismatch: {F_edge_h.sum()}"
+    assert abs(float(F_edge_f.sum()) - (-5.0)) < 1e-12, f"full edge force mismatch: {F_edge_f.sum()}"
 
     # End-to-end verification on a tiny continuous-angle optimization
     with tempfile.TemporaryDirectory() as td:

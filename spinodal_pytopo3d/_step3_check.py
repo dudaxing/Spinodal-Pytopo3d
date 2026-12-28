@@ -135,6 +135,12 @@ def gate1_general_design_domain():
     ))
     assert float(np.max(res2["z"][pv])) == 0.0 and float(np.max(res2["rho_bar"][pv])) == 0.0
     assert float(np.min(res2["z"][ps])) == 1.0
+    from spinodal_pytopo3d.simp_baseline import simp_topopt
+    xp_base, f_base = simp_topopt(
+        nx, ny, nz, 0.20, 3.0, H, Hs, dcfg["F"], dcfg["freedofs0"],
+        maxiter=8, use_pardiso=False, passive_z=ps, passive_void=pv, verbose=False,
+    )
+    assert np.isfinite(f_base) and float(np.max(xp_base[pv])) == 0.0
     print(f"[gate1:domain] void={int(pv.sum())}, solid={int(ps.sum())}, void-FD max_err={max_err:.2e}, enforce=OK")
     assert max_err < 2e-5
 
@@ -302,6 +308,27 @@ def gate3_pnorm_stress_adjoint_and_mma2():
     s_con = res_con["history"]["sigma_pn"][-1]
     print(f"[gate3:mma-m2] unconstrained sigma_pn={s_free:.4e} | target={target_s:.4e} | constrained={s_con:.4e} | vol={res_con['vol']:.4f}")
     assert s_con < s_free and abs(res_con["vol"] - 0.25) < 0.02
+
+    # Regression check: multi-loadcase (n_lc=2) stress adjoint on GPU matches CPU
+    try:
+        import cupy as cp  # noqa: F401
+        from spinodal_pytopo3d.run_continuous_spinodoid import build_bend_torsion_forces
+        F2 = build_bend_torsion_forces(nx, ny, nz, ndof)
+        free_full, _ = build_cantilever_supports(nx, ny, nz, ndof, "none")
+        Hf, Hsf = build_filter_fast(nx, ny, nz, 1.4)
+        cfea_c2 = ContinuousSpinodoidFEA(nx, ny, nz, F2, free_full, Hf, Hsf, use_pardiso=False, use_gpu=False)
+        cfea_g2 = ContinuousSpinodoidFEA(nx, ny, nz, F2, free_full, Hf, Hsf, use_pardiso=False, use_gpu=True, cg_tol=1e-10)
+        if cfea_g2._gpu:
+            oc2 = cfea_c2.analyze_continuous(z, Frac, t1, t2, t3, params, U_rot)
+            og2 = cfea_g2.analyze_continuous(z, Frac, t1, t2, t3, params, U_rot)
+            sc2 = compute_pnorm_stress_and_grad(cfea_c2, z, Frac, t1, t2, t3, params, U_rot, oc2)
+            sg2 = compute_pnorm_stress_and_grad(cfea_g2, z, Frac, t1, t2, t3, params, U_rot, og2)
+            rel_s = abs(sc2["sigma_pn"] - sg2["sigma_pn"]) / max(abs(sc2["sigma_pn"]), 1e-12)
+            rel_g = float(np.linalg.norm(sc2["ds_dz"] - sg2["ds_dz"]) / max(np.linalg.norm(sc2["ds_dz"]), 1e-12))
+            print(f"[gate3:stress-gpu-2lc] rel_sigma={rel_s:.2e}, rel_ds_dz={rel_g:.2e}")
+            assert rel_s < 1e-6 and rel_g < 1e-5
+    except ImportError:
+        pass
 
 
 def gate4_dfam_audit_and_streaming_slicer():

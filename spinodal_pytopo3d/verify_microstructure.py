@@ -282,7 +282,10 @@ def solve_matrixfree_h8(
     return x, -1, "NumPy Matrix-Free H8 (CPU)"
 
 
-def _build_fine_cantilever_bc(nx_f: int, ny_f: int, nz_f: int, symmetry: str = "none", load_mode: str = "tip"):
+def _build_fine_cantilever_bc(
+    nx_f: int, ny_f: int, nz_f: int,
+    symmetry: str = "none", load_mode: str = "tip", spc: int = 1,
+):
     nnodes = (nx_f + 1) * (ny_f + 1) * (nz_f + 1)
     ndof = 3 * nnodes
     free = np.ones(ndof, dtype=bool)
@@ -300,23 +303,25 @@ def _build_fine_cantilever_bc(nx_f: int, ny_f: int, nz_f: int, symmetry: str = "
 
     F = np.zeros(ndof, dtype=np.float64)
     if load_mode == "tip":
-        # Distribute point load over a tiny 1-macro-element patch around tip center
-        # (reduces fine-mesh point-load singularity while keeping exact total force)
+        # Concentrated tip load matching macro tip_load_force total force
         iy_c = 0 if symmetry == "half-y" else ny_f // 2
         iz_c = nz_f // 2
         nid = _c_nid(nx_f, iy_c, iz_c, ny_f, nz_f)
         F[3 * nid + 2] = -0.5 if symmetry == "half-y" else -1.0
-    else:
-        # Distributed edge load along x = nx_f, z = 0 matching macro total force
+    elif load_mode == "edge":
+        # Distributed edge load along x = nx_f, z = 0 matching macro edge_load_force
+        # total force: -(ny_macro + 0.5) for half-y, -(ny_macro + 1) for full domain.
+        ny_macro = ny_f / float(max(int(spc), 1))
         weights = np.ones(ny_f + 1, dtype=np.float64)
         if symmetry == "half-y":
             weights[0] = 0.5
-        # Scale so total force matches macro edge_load_force
-        total = -float(ny_f + 0.5 if symmetry == "half-y" else ny_f + 1)
+        total = -float(ny_macro + 0.5 if symmetry == "half-y" else ny_macro + 1.0)
         weights = weights / np.sum(weights)
         for iy in range(ny_f + 1):
             nid = _c_nid(nx_f, iy, 0, ny_f, nz_f)
             F[3 * nid + 2] = total * weights[iy]
+    else:
+        raise ValueError(f"Unsupported load_mode '{load_mode}'; choose 'tip' or 'edge'")
     return F, free
 
 
@@ -330,6 +335,7 @@ def verify_npz_microstructure(
     tol: float = 1e-6,
     use_gpu: bool = True,
     declutter: bool = True,
+    load_mode: Optional[str] = None,
 ) -> Dict:
     """Embed microstructure from `npz_path` onto `(spc*nx, spc*ny, spc*nz)` voxel grid
     and solve full-scale isotropic H8 FEA to compare against homogenized compliance."""
@@ -344,8 +350,17 @@ def verify_npz_microstructure(
 
     t0 = time.perf_counter()
     d = np.load(npz_path)
+    if "problem" in d.files and str(d["problem"]) != "cantilever":
+        raise ValueError(
+            f"verify_npz_microstructure currently supports cantilever BCs only "
+            f"(got problem={str(d['problem'])!r} in {npz_path})"
+        )
     nx, ny, nz = int(d["nelx"]), int(d["nely"]), int(d["nelz"])
     sym = str(d["symmetry"]) if "symmetry" in d.files else "none"
+    if load_mode is None or load_mode == "auto":
+        resolved_load = str(d["load"]) if "load" in d.files else "tip"
+    else:
+        resolved_load = str(load_mode)
     f_hom = float(d["c"]) if "c" in d.files else float("nan")
     vol_macro = float(np.mean(d["V"])) if "V" in d.files else float(d["volfrac"])
     has_thetas = all(k in d.files for k in ("theta1", "theta2", "theta3"))
@@ -383,14 +398,19 @@ def verify_npz_microstructure(
         if declutter:
             solid, _, _ = keep_largest_component(solid, connectivity=6)
 
-    # Pin 1-voxel neighborhood around tip load node solid so point-load doesn't punch into void
-    iy_l = 0 if sym == "half-y" else ny_f // 2
-    iz_l = nz_f // 2
-    solid[max(0, nx_f - spc):nx_f, max(0, iy_l - 1):min(ny_f, iy_l + 2), max(0, iz_l - 1):min(nz_f, iz_l + 2)] = True
+    # Pin 1-voxel neighborhood around loaded region solid so load doesn't punch into void
+    if resolved_load == "tip":
+        iy_l = 0 if sym == "half-y" else ny_f // 2
+        iz_l = nz_f // 2
+        solid[max(0, nx_f - spc):nx_f, max(0, iy_l - 1):min(ny_f, iy_l + 2), max(0, iz_l - 1):min(nz_f, iz_l + 2)] = True
+    else:
+        solid[max(0, nx_f - spc):nx_f, :, 0:min(nz_f, 2)] = True
 
     vol_actual = float(np.mean(solid))
     E_grid = np.where(solid, 1.0, float(E_void))
-    F_c, free_c = _build_fine_cantilever_bc(nx_f, ny_f, nz_f, symmetry=sym, load_mode="tip")
+    F_c, free_c = _build_fine_cantilever_bc(
+        nx_f, ny_f, nz_f, symmetry=sym, load_mode=resolved_load, spc=spc
+    )
 
     t_solve = time.perf_counter()
     U_c, cg_iters, backend = solve_matrixfree_h8(
@@ -434,13 +454,15 @@ def main():
     p.add_argument("--n-waves", type=int, default=128)
     p.add_argument("--E-void", type=float, default=1e-4)
     p.add_argument("--tol", type=float, default=1e-6)
+    p.add_argument("--load-mode", choices=["auto", "tip", "edge"], default="auto",
+                   help="cantilever load type ('auto' reads from .npz or defaults to 'tip')")
     p.add_argument("--no-gpu", action="store_true")
     p.add_argument("--no-declutter", action="store_true")
     args = p.parse_args()
     verify_npz_microstructure(
         args.npz, spc=args.spc, m_wave=args.m_wave, n_waves=args.n_waves,
         E_void=args.E_void, tol=args.tol, use_gpu=not args.no_gpu,
-        declutter=not args.no_declutter,
+        declutter=not args.no_declutter, load_mode=args.load_mode,
     )
 
 

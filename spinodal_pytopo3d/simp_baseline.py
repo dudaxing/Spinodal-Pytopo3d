@@ -35,7 +35,8 @@ def isotropic_unit_KE(nu: float = 0.3, h: float = 1.0) -> np.ndarray:
 
 def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
                 maxiter=300, tol=1e-3, move=0.2, Emin=1e-9, E0=1.0, nu=0.3,
-                use_pardiso=True, use_gpu=False, cg_tol=1e-8, verbose=True):
+                use_pardiso=True, use_gpu=False, cg_tol=1e-8,
+                passive_z=None, passive_void=None, verbose=True):
     """Standard SIMP+OC with vectorized bincount assembly and optional GPU CG.
 
     Returns (xPhys, compliance).
@@ -90,8 +91,21 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
     if verbose:
         print(f"[baseline] solver: {name}")
 
+    pv = (np.asarray(passive_void, dtype=bool).ravel()
+          if passive_void is not None else np.zeros(nele, dtype=bool))
+    pz = (np.asarray(passive_z, dtype=bool).ravel() & ~pv
+          if passive_z is not None else np.zeros(nele, dtype=bool))
+    has_pv = bool(np.any(pv))
+    has_pz = bool(np.any(pz))
+
     x = np.full(nele, volfrac)
+    if has_pv:
+        x[pv] = 0.0
+    if has_pz:
+        x[pz] = 1.0
     xPhys = (H @ x) / Hs
+    if has_pv:
+        xPhys[pv] = 0.0
     c = np.inf
 
     for it in range(maxiter):
@@ -106,8 +120,11 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
         c = float(np.sum(stiff * ce))
         dc = -penal * (E0 - Emin) * xPhys ** (penal - 1) * ce
         dv = np.ones(nele)
-        dc = H @ (dc / Hs)
-        dv = H @ (dv / Hs)
+        if has_pv:
+            dc[pv] = 0.0
+            dv[pv] = 0.0
+        dc = H.T @ (dc / Hs)
+        dv = np.maximum(H.T @ (dv / Hs), 1e-12)
 
         # OC bisection
         l1, l2 = 1e-9, 1e9
@@ -117,7 +134,13 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
             xnew = np.maximum(0.0, np.maximum(x - move,
                     np.minimum(1.0, np.minimum(x + move,
                     x * np.sqrt(np.maximum(-dc / dv / lmid, 0.0))))))
+            if has_pv:
+                xnew[pv] = 0.0
+            if has_pz:
+                xnew[pz] = 1.0
             xPhys = (H @ xnew) / Hs
+            if has_pv:
+                xPhys[pv] = 0.0
             if xPhys.mean() > volfrac:
                 l1 = lmid
             else:

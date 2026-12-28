@@ -200,12 +200,14 @@ def run(args):
         gpu_precond=args.gpu_precond,
         load_weights=custom_weights,
     )
-    if fea.n_lc > 1:
+    if fea.n_lc > 1 and custom_weights is None:
         from spinodal_pytopo3d.spinodal_fea import SpinodalParams
         z_bal = np.full(fea.nele, min(args.volfrac, 1.0))
         w_bal = fea.balance_load_weights(z_bal, SpinodalParams(penal=1.0, beta=1.0, eta=0.5, Emin=1e-4))
         print(f"[multi-lc] balanced {fea.n_lc} loadcases (50/50 initial strain energy), weights={w_bal}",
               flush=True)
+    elif fea.n_lc > 1:
+        print(f"[multi-lc] using custom domain load weights={fea.load_weights}", flush=True)
     print(f"[cont] problem={args.problem} ({nx}x{ny}x{nz}, sym={sym}, n_lc={fea.n_lc}, fig5={args.fig5}), "
           f"vol={args.volfrac}, rmin={rmin:.2f}, solver={fea.solver_name}", flush=True)
 

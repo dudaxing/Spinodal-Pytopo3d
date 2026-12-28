@@ -267,9 +267,6 @@ class SpinodalFEA:
         self._active_idx_g = cp.asarray(np.flatnonzero(self._active), dtype=cp.int32)
         self._dup_r_g = cp.asarray(self._dup_r, dtype=cp.int32)
         self._fd_g = cp.asarray(self.freedofs0, dtype=cp.int32)
-        self._H_g = cusp.csr_matrix(self.H)
-        self._HT_g = cusp.csr_matrix(self.H.T.tocsr())
-        self._Hs_g = cp.asarray(self.Hs, dtype=cp.float64)
         self._F_fd_g = cp.asarray(self.F[self.freedofs0], dtype=cp.float64)
         self._gpu_full = True
 

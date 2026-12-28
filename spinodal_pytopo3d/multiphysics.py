@@ -765,7 +765,7 @@ def compute_pnorm_stress_and_grad(
         saved_single = fea._x_prev
         saved_multi = fea._x_prev_multi
         fea._x_prev = None
-        fea._x_prev_multi = None
+        fea._x_prev_multi = {}
         try:
             cp = fea._cp
             R_fd_g = cp.asarray(R_all[fd, :], dtype=cp.float64)

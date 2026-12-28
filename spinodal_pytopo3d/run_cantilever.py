@@ -250,7 +250,9 @@ def run(args):
         xPhys0, f0 = simp_topopt(nelx, nely, nelz, args.volfrac, args.penal, H, Hs,
                                  F, freedofs0, maxiter=max(args.maxiter, 300),
                                  use_pardiso=not args.no_pardiso,
-                                 use_gpu=args.use_gpu, cg_tol=args.cg_tol, Emin=Emin)
+                                 use_gpu=args.use_gpu, cg_tol=args.cg_tol,
+                                 passive_z=passive_z, passive_void=passive_void,
+                                 Emin=Emin)
         print(f"\n[baseline] f0 = {f0:.6e}\n")
 
     cases = ["shell", "truss"] if args.case == "both" else [args.case]
