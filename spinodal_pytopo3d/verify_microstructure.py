@@ -357,10 +357,36 @@ def verify_npz_microstructure(
         )
     nx, ny, nz = int(d["nelx"]), int(d["nely"]), int(d["nelz"])
     sym = str(d["symmetry"]) if "symmetry" in d.files else "none"
+    if sym not in ("none", "half-y"):
+        raise ValueError(
+            f"verify_npz_microstructure supports standard cantilever symmetry "
+            f"'none' or 'half-y' only (got symmetry={sym!r} in {npz_path})"
+        )
+    if ("has_passive_void" in d.files and bool(d["has_passive_void"])) or (
+        "passive_void" in d.files and bool(np.any(d["passive_void"]))
+    ):
+        raise ValueError(
+            f"verify_npz_microstructure does not yet support passive_void obstacles "
+            f"from --domain-config ({npz_path})"
+        )
     if load_mode is None or load_mode == "auto":
-        resolved_load = str(d["load"]) if "load" in d.files else "tip"
+        if "load" in d.files:
+            resolved_load = str(d["load"])
+        elif "load_info" in d.files:
+            li = np.asarray(d["load_info"])
+            if li.ndim == 2 and li.shape[0] > 1 and np.all(li[:, 2] == 0):
+                resolved_load = "edge"
+            else:
+                resolved_load = "tip"
+        else:
+            resolved_load = "tip"
     else:
         resolved_load = str(load_mode)
+    if resolved_load not in ("tip", "edge"):
+        raise ValueError(
+            f"verify_npz_microstructure supports 'tip' or 'edge' cantilever loads only "
+            f"(got load={resolved_load!r} in {npz_path})"
+        )
     f_hom = float(d["c"]) if "c" in d.files else float("nan")
     vol_macro = float(np.mean(d["V"])) if "V" in d.files else float(d["volfrac"])
     has_thetas = all(k in d.files for k in ("theta1", "theta2", "theta3"))
@@ -374,14 +400,14 @@ def verify_npz_microstructure(
     if has_thetas:
         fields = {k: to_field_yxz(d[k], nx, ny, nz)
                   for k in ("rho_bar", "Frac", "theta1", "theta2", "theta3", "alpha", "beta", "gamma")}
-        # Evaluate embedded continuous GRF with padding=0 via center coordinates
+        # Evaluate embedded continuous GRF directly on exact fine voxel centers (no half-voxel shift, no marching cubes)
         _, _, _, _, (comb, _, _, _) = build_continuous_spinodoid_surface(
             fields, spc=spc, m=m_wave, n_waves=n_waves, seed=seed,
             sigma_cells=0.30, padding=0.0, declutter=declutter,
             return_volume=True, use_gpu=use_gpu,
+            coords=(xc, yc, zc), compute_mesh=False,
         )
-        # Crop/align to exact (nx_f, ny_f, nz_f) voxel centers
-        solid = (comb[:nx_f, :ny_f, :nz_f] <= 0.0)
+        solid = (comb <= 0.0)
     else:
         fields = {k: to_field_yxz(d[k], nx, ny, nz)
                   for k in ("rho_bar", "Frac", "alpha", "beta", "gamma")}
@@ -426,6 +452,7 @@ def verify_npz_microstructure(
         fine_grid=(nx_f, ny_f, nz_f),
         fine_dofs=int(F_c.size),
         symmetry=sym,
+        load_mode=resolved_load,
         is_continuous=bool(has_thetas),
         vol_macro=vol_macro,
         vol_embedded=vol_actual,

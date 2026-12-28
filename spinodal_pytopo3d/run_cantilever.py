@@ -156,13 +156,12 @@ def run(args):
     if args.symmetry == "half-y":
         print("[symmetry] half-y: solve half-width domain with u_y=0 on the x1-x3 center plane")
 
-    F = (tip_load_force(nelx, nely, nelz, ndof, args.symmetry) if args.load == "tip"
-         else edge_load_force(nelx, nely, nelz, ndof, args.symmetry))
-    load_info = load_summary(F, nelx, nely, nelz)
-    print(f"[load] nonzero nodal loads: {load_info}")
-    freedofs0, fixeddof0 = build_cantilever_supports(nelx, nely, nelz, ndof, args.symmetry)
-    print(f"[support] fixed DOFs: {fixeddof0.size}")
-    passive_z = make_load_pad_mask(nelx, nely, nelz, args.load_pad_radius, args.symmetry)
+    sym = args.symmetry
+    load_kind = args.load
+    F = (tip_load_force(nelx, nely, nelz, ndof, sym) if args.load == "tip"
+         else edge_load_force(nelx, nely, nelz, ndof, sym))
+    freedofs0, fixeddof0 = build_cantilever_supports(nelx, nely, nelz, ndof, sym)
+    passive_z = make_load_pad_mask(nelx, nely, nelz, args.load_pad_radius, sym)
     passive_void = None
     passive_frac_value = args.load_pad_frac if passive_z.any() else None
     if args.domain_config:
@@ -170,24 +169,42 @@ def run(args):
         dcfg = load_domain_config(args.domain_config, nelx=nelx, nely=nely, nelz=nelz)
         if dcfg["passive_void"].any():
             passive_void = dcfg["passive_void"]
+            passive_z = passive_z & ~passive_void
             print(f"[domain] passive_void obstacle elements = {int(passive_void.sum())} "
                   f"({100.0 * passive_void.mean():.1f}%)")
         if dcfg["passive_solid"].any():
             passive_z = passive_z | dcfg["passive_solid"]
+            if passive_void is not None:
+                passive_z = passive_z & ~passive_void
             if dcfg["passive_frac_value"] is not None:
                 passive_frac_value = float(dcfg["passive_frac_value"])
             elif passive_frac_value is None:
                 passive_frac_value = args.load_pad_frac
             print(f"[domain] passive_solid elements = {int(passive_z.sum())}")
         if dcfg["has_custom_bc"]:
-            F = dcfg["F"] if dcfg["F"].ndim == 1 else dcfg["F"][:, 0]
+            F_cfg = dcfg["F"]
+            if F_cfg.ndim == 2 and F_cfg.shape[1] > 1:
+                raise ValueError(
+                    f"run_cantilever.py supports single-loadcase problems only "
+                    f"(got {F_cfg.shape[1]} loadcases in {args.domain_config}); "
+                    f"use run_continuous_spinodoid.py --domain-config instead."
+                )
+            F = F_cfg if F_cfg.ndim == 1 else F_cfg[:, 0]
             freedofs0 = dcfg["freedofs0"]
+            fixed_mask = np.ones(ndof, dtype=bool)
+            fixed_mask[freedofs0] = False
+            fixeddof0 = np.flatnonzero(fixed_mask)
+            sym = "custom"
+            load_kind = "custom"
             print(f"[domain] loaded custom supports/loads from {args.domain_config}")
+    load_info = load_summary(F, nelx, nely, nelz)
+    print(f"[load] nonzero nodal loads: {load_info}")
+    print(f"[support] fixed DOFs: {fixeddof0.size}")
     if passive_z.any():
         pad_vol = passive_z.sum() * (passive_frac_value or 1.0) / (nelx * nely * nelz)
         print(f"[load-pad] passive elements={int(passive_z.sum())}, radius={args.load_pad_radius:g}, "
               f"Frac={passive_frac_value}, minimum volume contribution={pad_vol:.5f}")
-    mirror_filter = (args.symmetry == "half-y")
+    mirror_filter = (sym == "half-y")
     H, Hs = build_filter(nelx, nely, nelz, rmin, mirror_y0=mirror_filter)
     if mirror_filter:
         print("[filter] y=0 mirror-symmetric density filter enabled for half-y domain")
@@ -247,12 +264,14 @@ def run(args):
               f"M_nd = {100*_grayness_mnd(res0['rho_bar']):.2f}%\n")
     else:
         print("=" * 60, "\n[baseline] standard solid-isotropic SIMP\n", "=" * 60, sep="")
+        fea.reset_gpu_warmstart()
         xPhys0, f0 = simp_topopt(nelx, nely, nelz, args.volfrac, args.penal, H, Hs,
                                  F, freedofs0, maxiter=max(args.maxiter, 300),
                                  use_pardiso=not args.no_pardiso,
                                  use_gpu=args.use_gpu, cg_tol=args.cg_tol,
                                  passive_z=passive_z, passive_void=passive_void,
-                                 Emin=Emin)
+                                 Emin=Emin, gpu_fea=(fea if args.use_gpu else None))
+        fea.reset_gpu_warmstart()
         print(f"\n[baseline] f0 = {f0:.6e}\n")
 
     cases = ["shell", "truss"] if args.case == "both" else [args.case]
@@ -345,9 +364,14 @@ def run(args):
             load_info=np.array(load_info, dtype=float),
             fixed_dof_count=int(fixeddof0.size),
             passive_z=passive_z.astype(np.uint8),
+            passive_void=(passive_void.astype(np.uint8) if passive_void is not None
+                          else np.zeros(nelx * nely * nelz, dtype=np.uint8)),
+            has_passive_void=bool(passive_void is not None and passive_void.any()),
             load_pad_radius=float(args.load_pad_radius),
             load_pad_frac=float(passive_frac_value) if passive_frac_value is not None else np.nan,
-            symmetry=np.array(args.symmetry),
+            symmetry=np.array(sym),
+            problem=np.array("cantilever"),
+            load=np.array(load_kind),
             nelx=nelx, nely=nely, nelz=nelz, volfrac=args.volfrac,
         )
         _save_plots(res, label, f0)

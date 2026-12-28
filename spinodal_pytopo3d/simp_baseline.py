@@ -36,9 +36,11 @@ def isotropic_unit_KE(nu: float = 0.3, h: float = 1.0) -> np.ndarray:
 def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
                 maxiter=300, tol=1e-3, move=0.2, Emin=1e-9, E0=1.0, nu=0.3,
                 use_pardiso=True, use_gpu=False, cg_tol=1e-8,
-                passive_z=None, passive_void=None, verbose=True):
+                passive_z=None, passive_void=None, verbose=True, gpu_fea=None):
     """Standard SIMP+OC with vectorized bincount assembly and optional GPU CG.
 
+    Passing an existing GPU `SpinodalFEA` via `gpu_fea` avoids allocating a
+    second GPU stiffness matrix when running baseline + spinodal back-to-back.
     Returns (xPhys, compliance).
     """
     nele = nelx * nely * nelz
@@ -60,8 +62,10 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
     Kff = sp.csr_matrix((np.zeros(len(i_u)), (i_u, j_u)), shape=(nfree, nfree))
     Kff.sort_indices()
 
-    gpu_fea = None
-    if use_gpu:
+    if gpu_fea is not None and getattr(gpu_fea, "_gpu", False) and gpu_fea.Kff.data.size == Kff.data.size:
+        pass
+    elif use_gpu:
+        gpu_fea = None
         try:
             from spinodal_pytopo3d.spinodal_fea import SpinodalFEA
             gpu_fea = SpinodalFEA(
@@ -72,6 +76,8 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
                 gpu_fea = None
         except Exception:
             gpu_fea = None
+    else:
+        gpu_fea = None
 
     if gpu_fea is not None:
         name = gpu_fea.solver_name
@@ -126,22 +132,44 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
         dc = H.T @ (dc / Hs)
         dv = np.maximum(H.T @ (dv / Hs), 1e-12)
 
-        # OC bisection
-        l1, l2 = 1e-9, 1e9
-        xnew = x
-        while (l2 - l1) / (l1 + l2) > 1e-3:
-            lmid = 0.5 * (l1 + l2)
-            xnew = np.maximum(0.0, np.maximum(x - move,
+        # Scale-free OC bisection with dynamic bracketing
+        ratio = np.maximum(-dc / dv, 0.0)
+        pos_r = ratio[ratio > 0.0]
+        lam_ref = float(np.median(pos_r)) if pos_r.size else 1.0
+        l1 = lam_ref * 1e-4
+        l2 = lam_ref * 1e4
+
+        def _oc_eval(lam: float):
+            xn = np.maximum(0.0, np.maximum(x - move,
                     np.minimum(1.0, np.minimum(x + move,
-                    x * np.sqrt(np.maximum(-dc / dv / lmid, 0.0))))))
+                    x * np.sqrt(ratio / max(lam, 1e-300))))))
             if has_pv:
-                xnew[pv] = 0.0
+                xn[pv] = 0.0
             if has_pz:
-                xnew[pz] = 1.0
-            xPhys = (H @ xnew) / Hs
+                xn[pz] = 1.0
+            xp = (H @ xn) / Hs
             if has_pv:
-                xPhys[pv] = 0.0
-            if xPhys.mean() > volfrac:
+                xp[pv] = 0.0
+            return xn, xp, float(xp.mean())
+
+        for _ in range(25):
+            _, _, v1 = _oc_eval(l1)
+            if v1 >= volfrac:
+                break
+            l1 *= 0.1
+        for _ in range(25):
+            _, _, v2 = _oc_eval(l2)
+            if v2 <= volfrac:
+                break
+            l2 *= 10.0
+
+        xnew = x
+        for _ in range(60):
+            if (l2 - l1) / max(l1 + l2, 1e-300) <= 1e-3:
+                break
+            lmid = 0.5 * (l1 + l2)
+            xnew, xPhys, vmid = _oc_eval(lmid)
+            if vmid > volfrac:
                 l1 = lmid
             else:
                 l2 = lmid
@@ -154,5 +182,16 @@ def simp_topopt(nelx, nely, nelz, volfrac, penal, H, Hs, F, freedofs0,
             if verbose:
                 print(f"[baseline] converged at it {it} (change {change:.2e})")
             break
+    else:
+        if maxiter > 0 and change >= tol:
+            # Ensure returned compliance corresponds to the final updated xPhys
+            stiff = Emin + xPhys ** penal * (E0 - Emin)
+            elem_vals = (stiff[:, None] * KE_flat[None, :]).ravel()
+            Kff.data[:] = np.bincount(dup_r, weights=elem_vals[active], minlength=Kff.data.size)
+            U = np.zeros(ndof)
+            U[freedofs0] = solver(Kff, F[freedofs0])
+            Ue = U[edof0]
+            ce = np.einsum("ij,jk,ik->i", Ue, KE, Ue, optimize=True)
+            c = float(np.sum(stiff * ce))
 
     return xPhys, c

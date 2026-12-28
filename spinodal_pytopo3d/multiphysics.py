@@ -355,6 +355,7 @@ class ThermoMechanicalSpinodoidFEA:
         k_min: float = 1e-3,
         penal_th: float = 3.0,
         aniso_strength: float = 0.42,
+        use_pardiso: Optional[bool] = None,
     ):
         self.mech = mech_fea
         self.nelx, self.nely, self.nelz = mech_fea.nelx, mech_fea.nely, mech_fea.nelz
@@ -368,6 +369,21 @@ class ThermoMechanicalSpinodoidFEA:
         self.k_min = float(k_min)
         self.penal_th = float(penal_th)
         self.aniso_strength = float(aniso_strength)
+
+        # Select thermal sparse direct solver (PyPardiso when available & requested)
+        if use_pardiso is None:
+            mech_solver = getattr(mech_fea, "_solver", None)
+            mech_mod = getattr(mech_solver, "__module__", "") if mech_solver is not None else ""
+            want_pardiso = mech_mod.startswith("pypardiso") or bool(getattr(mech_fea, "_gpu", False))
+        else:
+            want_pardiso = bool(use_pardiso)
+        self._th_solver = spsolve
+        if want_pardiso:
+            try:
+                import pypardiso
+                self._th_solver = pypardiso.spsolve
+            except Exception:
+                self._th_solver = spsolve
 
         # Element scalar node connectivity directly from mech_fea.edof0 (every 3rd entry // 3)
         self.enod0 = np.ascontiguousarray(mech_fea.edof0[:, 0::3] // 3, dtype=np.int32)
@@ -438,7 +454,7 @@ class ThermoMechanicalSpinodoidFEA:
         )
 
         T = np.zeros(self.nnodes, dtype=np.float64)
-        T[self.free_th] = spsolve(self.Kff_th, self.Q[self.free_th])
+        T[self.free_th] = self._th_solver(self.Kff_th, self.Q[self.free_th])
         c_th = float(np.dot(self.Q, T))
 
         # Per-element temperature gradient at 8 scaled Gauss points: g:(nele, 8, 3)
@@ -584,7 +600,10 @@ def optimize_thermo_mechanical(
                     mma.reset_asymptotes(); so3_updater.reset_scale()
             params.penal = opt.penal_steps[min(cont_k, len(opt.penal_steps) - 1)]
         if beta_start is not None and it > beta_start and (it - beta_start) % opt.beta_period == 0:
-            params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
+            if opt.beta_add > 0:
+                params.beta = min(params.beta + opt.beta_add, opt.beta_max)
+            else:
+                params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
 
         if c_m0 is None:
             o0 = tm_fea.analyze_coupled(z, Frac, t1, t2, t3, params, U_rot, w_mech, w_th, 1.0, 1.0, opt.filter_theta)
@@ -597,6 +616,9 @@ def optimize_thermo_mechanical(
         )
         J, vol = out["J"], out["vol"]
         g = vol - opt.volfrac
+
+        z_old, f_old = z.copy(), Frac.copy()
+        t_old = np.column_stack([t1, t2, t3])
 
         x_old = np.concatenate([z, Frac, t1 / 90.0, t2 / 90.0, t3 / 90.0])
         f0_scale = 10.0
@@ -620,10 +642,17 @@ def optimize_thermo_mechanical(
 
         f_ori, g_ori = J, out["dJ_domega"]
         if opt.orient_reg > 0.0:
-            r_val, dr_dw = nematic_orientation_regularization(fea, U_rot, out["rho_bar"])
+            r_val, dr_dw = nematic_orientation_regularization(
+                fea, U_rot, out["rho_bar"], axis_weights=(0.5, 0.5, 1.0)
+            )
             f_ori += opt.orient_reg * r_val
             g_ori = g_ori + opt.orient_reg * dr_dw
-        U_rot, _ = so3_updater.update(U_rot, f_ori, g_ori, active_mask=(out["rho_bar"] > 0.1))
+        U_rot, ang_chg = so3_updater.update(U_rot, f_ori, g_ori, active_mask=(out["rho_bar"] > 0.1))
+
+        t_chg = float(np.mean(np.abs(np.column_stack([t1, t2, t3]) - t_old))) / 90.0
+        change = float(
+            (np.mean(np.abs(z - z_old)) + np.mean(np.abs(Frac - f_old)) + t_chg + ang_chg) / 4.0
+        )
 
         hist["J"].append(J); hist["c_mech"].append(out["c_mech"])
         hist["c_th"].append(out["c_th"]); hist["vol"].append(vol); hist["g"].append(g)
@@ -634,6 +663,10 @@ def optimize_thermo_mechanical(
                                       mask=(out["rho_bar"] >= 0.5))
             print(f"[TM] it {it:3d} | J={J:.4f} | c_m={out['c_mech']:.3e} | c_th={out['c_th']:.3e} "
                   f"| vol={vol:.4f} | L={100*mb['lamellar']:4.1f}% C={100*mb['columnar']:4.1f}%", flush=True)
+        if change < opt.tol and params.beta >= opt.beta_max - 1e-9 and abs(g) < 1e-3:
+            if opt.verbose:
+                print(f"[TM] Converged at it {it} (change={change:.2e}, beta={params.beta:.1f}).")
+            break
 
     alpha, beta, gamma = sm.rot3_to_euler(U_rot)
     return dict(
@@ -694,7 +727,7 @@ def compute_pnorm_stress_and_grad(
     CH, dCH_drho, dCH_dt1, dCH_dt2, dCH_dt3 = fea.surrogate.predict(
         Frac, t1_p, t2_p, t3_p, return_grad=True
     )
-    N, _, _, _ = sm.rotation_voigt_from_U(U_rot)
+    N, dN0, dN1, dN2 = sm.rotation_voigt_from_U(U_rot)
     D_rot = np.einsum("eki,ekl,elj->eij", N, CH, N, optimize=True)
 
     # Center B-matrix of H8 element: exact average of the 8 unscaled Gauss points
@@ -739,6 +772,7 @@ def compute_pnorm_stress_and_grad(
     exp_dt1 = np.zeros(nele, dtype=np.float64)
     exp_dt2 = np.zeros(nele, dtype=np.float64)
     exp_dt3 = np.zeros(nele, dtype=np.float64)
+    exp_domega = np.zeros((nele, 3), dtype=np.float64)
 
     flat_edof = fea.edof0.ravel()
     for l in range(n_lc):
@@ -751,6 +785,13 @@ def compute_pnorm_stress_and_grad(
         exp_dt1 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt1, e_loc)
         exp_dt2 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt2, e_loc)
         exp_dt3 += eta * np.einsum("ei,eij,ej->e", a_loc, dCH_dt3, e_loc)
+        for ax_i, dN in enumerate((dN0, dN1, dN2)):
+            dNa = np.einsum("eik,ek->ei", dN, a_l)
+            dNe0 = np.einsum("eik,ek->ei", dN, eps0_all[l])
+            exp_domega[:, ax_i] += eta * (
+                np.einsum("ei,eij,ej->e", dNa, CH, e_loc)
+                + np.einsum("ei,eij,ej->e", a_loc, CH, dNe0)
+            )
 
         # Element adjoint load: eta_e * B0^T @ D_rot_e @ a_l
         Da = np.einsum("eij,ej->ei", D_rot, a_l) * eta[:, None]       # (nele, 6)
@@ -786,6 +827,7 @@ def compute_pnorm_stress_and_grad(
     adj_dt1 = np.zeros(nele, dtype=np.float64)
     adj_dt2 = np.zeros(nele, dtype=np.float64)
     adj_dt3 = np.zeros(nele, dtype=np.float64)
+    adj_domega = np.zeros((nele, 3), dtype=np.float64)
 
     for l in range(n_lc):
         Ue = U_all[fea.edof0, l]
@@ -799,12 +841,20 @@ def compute_pnorm_stress_and_grad(
         adj_dt1 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt1, Nu, optimize=True)
         adj_dt2 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt2, Nu, optimize=True)
         adj_dt3 -= E_simp * np.einsum("egi,eij,egj->e", Nl, dCH_dt3, Nu, optimize=True)
+        for ax_i, dN in enumerate((dN0, dN1, dN2)):
+            dNl = np.einsum("eik,egk->egi", dN, el, optimize=True)
+            dNu = np.einsum("eik,egk->egi", dN, eu, optimize=True)
+            adj_domega[:, ax_i] -= E_simp * (
+                np.einsum("egi,eij,egj->e", dNl, CH, Nu, optimize=True)
+                + np.einsum("egi,eij,egj->e", Nl, CH, dNu, optimize=True)
+            )
 
     ds_dz = fea.filter_z_T(exp_drb * d_rho_bar + adj_dE * dE_drt)
     ds_dFrac = exp_drho + adj_drho
     ds_dt1_p = exp_dt1 + adj_dt1
     ds_dt2_p = exp_dt2 + adj_dt2
     ds_dt3_p = exp_dt3 + adj_dt3
+    ds_domega = exp_domega + adj_domega
     if filter_theta:
         ds_dt1 = fea.filter_T(ds_dt1_p)
         ds_dt2 = fea.filter_T(ds_dt2_p)
@@ -821,4 +871,5 @@ def compute_pnorm_stress_and_grad(
         ds_dt1=ds_dt1,
         ds_dt2=ds_dt2,
         ds_dt3=ds_dt3,
+        ds_domega=ds_domega,
     )

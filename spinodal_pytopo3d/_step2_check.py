@@ -265,6 +265,7 @@ def gate5_matrixfree_h8_and_micro_verify():
         npz = os.path.join(td, "micro_test.npz")
         np.savez(
             npz, nelx=12, nely=4, nelz=6, symmetry=np.array("half-y"),
+            problem=np.array("cantilever"), load=np.array("tip"),
             volfrac=0.18, c=res["c"], V=res["V"],
             rho_bar=res["rho_bar"], Frac=res["Frac"],
             theta1=res["theta1"], theta2=res["theta2"], theta3=res["theta3"],
@@ -272,6 +273,34 @@ def gate5_matrixfree_h8_and_micro_verify():
         )
         rep = verify_npz_microstructure(npz, spc=3, m_wave=1.2, n_waves=96, tol=1e-5, use_gpu=True)
         assert np.isfinite(rep["f_full"]) and rep["f_full"] > 0 and rep["cg_iters"] > 0
+        assert rep["load_mode"] == "tip"
+
+        # Verify edge auto-detection and custom/obstacle rejection guards
+        npz_edge = os.path.join(td, "micro_edge.npz")
+        np.savez(
+            npz_edge, nelx=12, nely=4, nelz=6, symmetry=np.array("half-y"),
+            problem=np.array("cantilever"), load=np.array("edge"),
+            volfrac=0.18, c=res["c"], V=res["V"],
+            rho_bar=res["rho_bar"], Frac=res["Frac"],
+            theta1=res["theta1"], theta2=res["theta2"], theta3=res["theta3"],
+            alpha=res["alpha"], beta=res["beta"], gamma=res["gamma"],
+        )
+        rep_e = verify_npz_microstructure(npz_edge, spc=2, m_wave=1.2, n_waves=64, tol=1e-5, use_gpu=True)
+        assert rep_e["load_mode"] == "edge" and np.isfinite(rep_e["f_full"]) and rep_e["f_full"] > 0
+
+        for tag, extra in [
+            ("custom_sym", dict(symmetry=np.array("custom"), load=np.array("custom"))),
+            ("has_void", dict(symmetry=np.array("half-y"), load=np.array("tip"), has_passive_void=True)),
+            ("mbb", dict(symmetry=np.array("quarter"), problem=np.array("mbb"), load=np.array("line"))),
+        ]:
+            bad_npz = os.path.join(td, f"bad_{tag}.npz")
+            np.savez(bad_npz, nelx=12, nely=4, nelz=6, volfrac=0.18, c=1.0, **extra)
+            raised = False
+            try:
+                verify_npz_microstructure(bad_npz, spc=2, use_gpu=False)
+            except ValueError:
+                raised = True
+            assert raised, f"verify_npz_microstructure should reject {tag}"
 
 
 if __name__ == "__main__":

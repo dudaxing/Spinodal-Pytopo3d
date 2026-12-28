@@ -499,12 +499,14 @@ class ContinuousOptOptions:
 
 
 def _angle_subiterations_cont(fea: ContinuousSpinodoidFEA, z, Frac, t1, t2, t3,
-                              U_rot, params, so3_sub, obj0, opt: ContinuousOptOptions):
+                              U_rot, params, so3_sub, obj0, opt: ContinuousOptOptions,
+                              lam_stress: float = 0.0):
     cache = fea.macro_material_cache_cont(
         z, Frac, t1, t2, t3, params, filter_theta=opt.filter_theta
     )
     rho_bar = cache[2]
     active = rho_bar > 0.1
+    use_stress = bool(opt.max_stress is not None and opt.max_stress > 0.0)
     so3_sub.reset_scale()
     for _ in range(opt.angle_subiters):
         o = fea.analyze_continuous(
@@ -512,6 +514,19 @@ def _angle_subiterations_cont(fea: ContinuousSpinodoidFEA, z, Frac, t1, t2, t3,
         )
         f_eff = o["c"] / obj0
         g_eff = o["dc_domega"] / obj0
+        if use_stress:
+            from .multiphysics import compute_pnorm_stress_and_grad
+            s_out = compute_pnorm_stress_and_grad(
+                fea, z, Frac, t1, t2, t3, params, U_rot, o,
+                p_norm=opt.stress_pnorm, q_relax=opt.stress_relax_q,
+                filter_theta=opt.filter_theta,
+            )
+            s_lim = float(opt.max_stress)
+            g_s = (s_out["sigma_pn"] - s_lim) / s_lim
+            g_pos = max(g_s, 0.0)
+            mu_s = 2.0
+            f_eff += lam_stress * g_s + 0.5 * mu_s * (g_pos * g_pos)
+            g_eff = g_eff + (lam_stress + mu_s * g_pos) * (s_out["ds_domega"] / s_lim)
         if opt.orient_reg > 0.0:
             r_val, dr_dw = nematic_orientation_regularization(
                 fea, U_rot, rho_bar, axis_weights=(0.5, 0.5, 1.0)
@@ -726,8 +741,14 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         if (opt.angle_subiters > 0 and opt.move_angle > 0
                 and it > 0 and it % opt.angle_period == 0
                 and it < angle_end and obj0 is not None):
+            lam_s_sub = (
+                max(float(mma.last_lam[1]), 0.0) / 10.0
+                if (use_stress and mma.last_lam is not None and mma.last_lam.size >= 2)
+                else 0.0
+            )
             U_rot = _angle_subiterations_cont(
-                fea, z, Frac, t1, t2, t3, U_rot, params, so3_sub, obj0, opt
+                fea, z, Frac, t1, t2, t3, U_rot, params, so3_sub, obj0, opt,
+                lam_stress=lam_s_sub,
             )
 
         out = fea.analyze_continuous(
@@ -788,6 +809,16 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         # --- Gimbal-lock-free SO(3) orientation update ---
         f_ori = c / obj0
         g_ori = out["dc_domega"] / obj0
+        if use_stress:
+            lam_s = (
+                max(float(mma.last_lam[1]), 0.0) / 10.0
+                if (mma.last_lam is not None and mma.last_lam.size >= 2)
+                else 0.0
+            )
+            g_pos = max(g_s, 0.0)
+            mu_s = 2.0
+            f_ori += lam_s * g_s + 0.5 * mu_s * (g_pos * g_pos)
+            g_ori = g_ori + (lam_s + mu_s * g_pos) * (s_out["ds_domega"] / s_lim)
         if opt.orient_reg > 0.0:
             r_val, dr_dw = nematic_orientation_regularization(
                 fea, U_rot, out["rho_bar"], axis_weights=(0.5, 0.5, 1.0)
@@ -832,18 +863,20 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
         last = out
 
         if opt.verbose and (it % opt.log_every == 0 or it == opt.max_iter - 1):
+            s_str = f" | s_pn={s_out['sigma_pn']:.3e}" if use_stress else ""
             print(
                 f"it {it:4d} | c={c:.4e} | vol={vol:.5f} | g={g:+.1e} | p={params.penal:.1f} "
                 f"| b={params.beta:4.1f} | L={100*mb['lamellar']:4.1f}% C={100*mb['columnar']:4.1f}% "
                 f"Cu={100*mb['cubic_hybrid']:4.1f}% I={100*mb['isotropic']:4.1f}% "
-                f"| Emax/Emin={np.mean(aniso):.2f}",
+                f"| Emax/Emin={np.mean(aniso):.2f}{s_str}",
                 flush=True,
             )
 
         if opt.checkpoint_path and opt.checkpoint_every > 0 and ((it + 1) % opt.checkpoint_every == 0):
             _save_ckpt(it)
 
-        if change < opt.tol and params.beta >= opt.beta_max - 1e-9 and abs(g) < 1e-3:
+        stress_ok = (not use_stress) or (g_s <= 1e-3)
+        if change < opt.tol and params.beta >= opt.beta_max - 1e-9 and abs(g) < 1e-3 and stress_ok:
             if opt.verbose:
                 print(f"Converged at it {it} (change={change:.2e}, beta={params.beta:.1f}).")
             _save_ckpt(it)
@@ -950,10 +983,18 @@ def build_continuous_spinodoid_surface(
     declutter: bool = True,
     return_volume: bool = False,
     use_gpu: bool = False,
+    coords: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+    compute_mesh: bool = True,
 ):
     """Embed a spatially varying continuous-(rho, theta1, theta2, theta3, U)
     spinodoid GRF inside the macro envelope with exact C^1 variance-normalized
-    blending across cell boundaries, and return (verts, faces, spacing, stats)."""
+    blending across cell boundaries, and return (verts, faces, spacing, stats).
+
+    Optional `coords=(xc, yc, zc)` evaluates the volume at custom 1D grid
+    coordinates (e.g., exact fine H8 voxel centers) instead of `make_axis_coords`.
+    Set `compute_mesh=False` with `return_volume=True` to skip marching cubes
+    when only the 3D level-set volume is needed.
+    """
     from .render_spinodal import (
         _dual_owners_and_ranges,
         _smoothstep,
@@ -969,9 +1010,14 @@ def build_continuous_spinodoid_surface(
     ny, nx, nz = rho_bar.shape
     mask = rho_bar >= thresh
 
-    xc = make_axis_coords(nx, spc, padding)
-    yc = make_axis_coords(ny, spc, padding)
-    zc = make_axis_coords(nz, spc, padding)
+    if coords is not None:
+        xc = np.asarray(coords[0], dtype=np.float32)
+        yc = np.asarray(coords[1], dtype=np.float32)
+        zc = np.asarray(coords[2], dtype=np.float32)
+    else:
+        xc = make_axis_coords(nx, spc, padding)
+        yc = make_axis_coords(ny, spc, padding)
+        zc = make_axis_coords(nz, spc, padding)
     macro_sdf = build_smooth_macro_field(mask, xc, yc, zc, spc, sigma_cells, volume_correct=True)
 
     nearest = nearest_material_index_map(mask)
@@ -1194,12 +1240,16 @@ def build_continuous_spinodoid_surface(
 
     # Pad boundary with positive value so marching cubes closes domain faces cleanly
     spacing = 1.0 / spc
-    pad = np.pad(comb, 1, mode="constant", constant_values=np.float32(0.5))
-    verts, faces, _, _ = measure.marching_cubes(pad, level=0.0, spacing=(spacing,) * 3)
-    # Shift back to physical cell coordinates
-    verts[:, 0] += float(xc[0]) - spacing
-    verts[:, 1] += float(yc[0]) - spacing
-    verts[:, 2] += float(zc[0]) - spacing
+    if compute_mesh:
+        pad = np.pad(comb, 1, mode="constant", constant_values=np.float32(0.5))
+        verts, faces, _, _ = measure.marching_cubes(pad, level=0.0, spacing=(spacing,) * 3)
+        # Shift back to physical cell coordinates
+        verts[:, 0] += float(xc[0]) - spacing
+        verts[:, 1] += float(yc[0]) - spacing
+        verts[:, 2] += float(zc[0]) - spacing
+    else:
+        verts = np.empty((0, 3), dtype=np.float32)
+        faces = np.empty((0, 3), dtype=np.int32)
 
     stats = dict(
         n_comp_raw=int(n_comp_raw),

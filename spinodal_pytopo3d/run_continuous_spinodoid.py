@@ -102,6 +102,7 @@ def run(args):
 
     if args.problem == "cantilever":
         sym = args.symmetry or "half-y"
+        load_kind = args.load
         F = (tip_load_force(nx, ny, nz, ndof, sym) if args.load == "tip"
              else edge_load_force(nx, ny, nz, ndof, sym))
         free, fixed = build_cantilever_supports(nx, ny, nz, ndof, sym)
@@ -109,12 +110,14 @@ def run(args):
     elif args.problem == "mbb":
         sym = args.symmetry or "quarter"
         load_mode = "point" if args.load == "tip" else "line"
+        load_kind = load_mode
         F = build_mbb_force(nx, ny, nz, ndof, sym, load_mode)
         free, fixed = build_mbb_supports(nx, ny, nz, ndof, sym)
         mirror_x0 = sym in ("quarter", "half-x")
         mirror_y0 = (sym == "quarter")
     elif args.problem == "bend_torsion":
         sym = "none"
+        load_kind = "bend_torsion"
         F = build_bend_torsion_forces(nx, ny, nz, ndof)
         free, fixed = build_cantilever_supports(nx, ny, nz, ndof, symmetry="none")
         mirror_x0, mirror_y0 = False, False
@@ -141,6 +144,7 @@ def run(args):
             free = dcfg["freedofs0"]
             custom_weights = dcfg["load_weights"]
             sym = "custom"
+            load_kind = "custom"
             mirror_x0, mirror_y0 = False, False
             print(f"[domain] loaded custom supports/loads from {args.domain_config}", flush=True)
 
@@ -287,10 +291,14 @@ def run(args):
             history_t1=np.array(h["mean_t1"]),
             history_t2=np.array(h["mean_t2"]),
             history_t3=np.array(h["mean_t3"]),
+            history_sigma_pn=np.array(h.get("sigma_pn", []), dtype=float),
+            history_sigma_max=np.array(h.get("sigma_max", []), dtype=float),
             grayness_mnd=float(mnd),
             solid_count=int(solid.sum()),
+            has_passive_void=bool(passive_void is not None and passive_void.any()),
             symmetry=np.array(sym),
             problem=np.array(args.problem),
+            load=np.array(load_kind),
             mode=np.array(mode),
             nelx=nx, nely=ny, nelz=nz, volfrac=args.volfrac,
         )

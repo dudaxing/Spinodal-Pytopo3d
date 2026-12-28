@@ -250,6 +250,7 @@ def run(args):
             fixed_dof_count=int(fixed.size),
             symmetry=np.array(args.symmetry),
             problem=np.array("mbb"),
+            load=np.array(args.load),
             nelx=nx, nely=ny, nelz=nz, volfrac=args.volfrac,
         )
         print(f"saved {npz_path}")

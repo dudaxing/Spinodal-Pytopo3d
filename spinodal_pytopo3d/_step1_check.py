@@ -183,19 +183,27 @@ def check_nodal_block_and_gpu():
 
 
 def check_cli_and_export():
+    import importlib.util
+    has_trimesh = importlib.util.find_spec("trimesh") is not None
     with tempfile.TemporaryDirectory() as td:
-        # 1) spinodoid_rve --angles --homogenize --save-stl --no-png
+        # 1) spinodoid_rve --angles --homogenize [--save-stl] --no-png
         out_base = os.path.join(td, "cell.png")
         cmd = [
             sys.executable, "-m", "spinodal_pytopo3d.spinodoid_rve",
             "--rho", "0.5", "--thetas", "45", "18", "0", "--angles", "15", "25", "10",
-            "--res", "16", "--homo-res", "12", "--homogenize", "--save-stl", "--no-png",
+            "--res", "16", "--homo-res", "12", "--homogenize", "--no-png",
             "--out", out_base,
         ]
+        if has_trimesh:
+            cmd.append("--save-stl")
         res = subprocess.run(cmd, capture_output=True, text=True)
         assert res.returncode == 0, f"spinodoid_rve failed:\n{res.stdout}\n{res.stderr}"
-        assert "[homogenize]" in res.stdout and os.path.exists(os.path.join(td, "cell.stl"))
-        print("[rve-cli] --angles + --homogenize + --save-stl OK")
+        assert "[homogenize]" in res.stdout
+        if has_trimesh:
+            assert os.path.exists(os.path.join(td, "cell.stl"))
+            print("[rve-cli] --angles + --homogenize + --save-stl OK")
+        else:
+            print("[rve-cli] --angles + --homogenize OK (trimesh optional, --save-stl skipped)")
 
         # 2) export.py --mirror-x --mirror-y --vtk on continuous npz
         nx, ny, nz = 4, 2, 2

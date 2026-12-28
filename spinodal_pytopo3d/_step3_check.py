@@ -135,12 +135,37 @@ def gate1_general_design_domain():
     ))
     assert float(np.max(res2["z"][pv])) == 0.0 and float(np.max(res2["rho_bar"][pv])) == 0.0
     assert float(np.min(res2["z"][ps])) == 1.0
+    from spinodal_pytopo3d.design_domain import build_bc_from_spec, build_region_mask
+    # Mixed absolute center + relative radius must work for cylinder and sphere
+    m_mix = build_region_mask(nx, ny, nz, [
+        {"type": "cylinder", "axis": "y", "center": [6.0, 3.0], "rel_radius": 0.25},
+        {"type": "sphere", "center": [2.0, 2.0, 3.0], "rel_radius": 0.30},
+    ])
+    assert m_mix.any()
+    # Support matching 0 nodes must raise ValueError (not produce singular K)
+    sup_raised = False
+    try:
+        build_bc_from_spec(
+            nx, ny, nz,
+            supports=[{"box": [99.0, 100.0, 0.0, 4.0, 0.0, 6.0], "dofs": ["x", "y", "z"]}],
+            loadcases=[{"loads": [{"box": [12.0, 12.0, 0.0, 4.0, 2.0, 4.0], "force": [0, 0, -1]}]}],
+        )
+    except ValueError:
+        sup_raised = True
+    assert sup_raised, "build_bc_from_spec should reject 0-node support spec"
+
     from spinodal_pytopo3d.simp_baseline import simp_topopt
     xp_base, f_base = simp_topopt(
         nx, ny, nz, 0.20, 3.0, H, Hs, dcfg["F"], dcfg["freedofs0"],
         maxiter=8, use_pardiso=False, passive_z=ps, passive_void=pv, verbose=False,
     )
     assert np.isfinite(f_base) and float(np.max(xp_base[pv])) == 0.0
+    # Scale-invariance check: scaling force by 1e-4 scales compliance by 1e-8
+    _, f_scaled = simp_topopt(
+        nx, ny, nz, 0.20, 3.0, H, Hs, dcfg["F"] * 1e-4, dcfg["freedofs0"],
+        maxiter=8, use_pardiso=False, passive_z=ps, passive_void=pv, verbose=False,
+    )
+    assert abs(f_scaled - f_base * 1e-8) / max(abs(f_base * 1e-8), 1e-30) < 1e-4
     print(f"[gate1:domain] void={int(pv.sum())}, solid={int(ps.sum())}, void-FD max_err={max_err:.2e}, enforce=OK")
     assert max_err < 2e-5
 
@@ -280,6 +305,20 @@ def gate3_pnorm_stress_adjoint_and_mma2():
                                              p_norm=8.0, q_relax=0.5)["sigma_pn"]
         fd = (sp_v - sm_v) / (2.0 * step_eps)
         errs[name] = abs(fd - grad[idx]) / max(abs(fd), abs(grad[idx]), 1e-10)
+    w_err = 0.0
+    for ax in range(3):
+        dw = np.zeros((nele, 3)); dw[idx, ax] = eps
+        Up = sm.rodrigues_exp(dw) @ U_rot
+        Um = sm.rodrigues_exp(-dw) @ U_rot
+        op = cfea.analyze_continuous(z, Frac, t1, t2, t3, params, Up)
+        sp_v = compute_pnorm_stress_and_grad(cfea, z, Frac, t1, t2, t3, params, Up, op,
+                                             p_norm=8.0, q_relax=0.5)["sigma_pn"]
+        om = cfea.analyze_continuous(z, Frac, t1, t2, t3, params, Um)
+        sm_v = compute_pnorm_stress_and_grad(cfea, z, Frac, t1, t2, t3, params, Um, om,
+                                             p_norm=8.0, q_relax=0.5)["sigma_pn"]
+        fd = (sp_v - sm_v) / (2.0 * eps)
+        w_err = max(w_err, abs(fd - s0["ds_domega"][idx, ax]) / max(abs(fd), abs(s0["ds_domega"][idx, ax]), 1e-10))
+    errs["omega"] = w_err
     print("[gate3:stress-FD]", ", ".join(f"{k}={v:.2e}" for k, v in errs.items()))
     assert max(errs.values()) < 1e-5
 
@@ -301,13 +340,21 @@ def gate3_pnorm_stress_adjoint_and_mma2():
     target_s = 0.85 * s_free
     opt_con = ContinuousOptOptions(
         volfrac=0.25, max_iter=25, penal_steps=(1.0, 2.0), penal_iters=(10, 15),
-        beta_period=10, beta_max=2.0, angle_subiters=0,
+        beta_period=10, beta_max=2.0, angle_subiters=2, angle_period=12,
         max_stress=target_s, stress_pnorm=8.0, stress_relax_q=0.5, verbose=False,
     )
     res_con = optimize_continuous(cfea, opt_con)
     s_con = res_con["history"]["sigma_pn"][-1]
     print(f"[gate3:mma-m2] unconstrained sigma_pn={s_free:.4e} | target={target_s:.4e} | constrained={s_con:.4e} | vol={res_con['vol']:.4f}")
     assert s_con < s_free and abs(res_con["vol"] - 0.25) < 0.02
+
+    # Regression check: early-stopping must NOT trigger while stress constraint is violated
+    res_infeas = optimize_continuous(cfea, ContinuousOptOptions(
+        volfrac=0.25, max_iter=4, tol=10.0, penal_steps=(), beta0=2.0, beta_max=2.0,
+        angle_subiters=0, max_stress=0.25 * s_free, verbose=False,
+    ))
+    assert len(res_infeas["history"]["c"]) == 4, "Early-stopped despite violated stress constraint"
+    assert np.all(np.isfinite(res_infeas["z"])) and np.isfinite(res_infeas["c"])
 
     # Regression check: multi-loadcase (n_lc=2) stress adjoint on GPU matches CPU
     try:
@@ -325,8 +372,9 @@ def gate3_pnorm_stress_adjoint_and_mma2():
             sg2 = compute_pnorm_stress_and_grad(cfea_g2, z, Frac, t1, t2, t3, params, U_rot, og2)
             rel_s = abs(sc2["sigma_pn"] - sg2["sigma_pn"]) / max(abs(sc2["sigma_pn"]), 1e-12)
             rel_g = float(np.linalg.norm(sc2["ds_dz"] - sg2["ds_dz"]) / max(np.linalg.norm(sc2["ds_dz"]), 1e-12))
-            print(f"[gate3:stress-gpu-2lc] rel_sigma={rel_s:.2e}, rel_ds_dz={rel_g:.2e}")
-            assert rel_s < 1e-6 and rel_g < 1e-5
+            rel_w = float(np.linalg.norm(sc2["ds_domega"] - sg2["ds_domega"]) / max(np.linalg.norm(sc2["ds_domega"]), 1e-12))
+            print(f"[gate3:stress-gpu-2lc] rel_sigma={rel_s:.2e}, rel_ds_dz={rel_g:.2e}, rel_ds_domega={rel_w:.2e}")
+            assert rel_s < 1e-6 and rel_g < 1e-5 and rel_w < 1e-5
     except ImportError:
         pass
 

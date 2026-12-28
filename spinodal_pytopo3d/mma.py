@@ -105,16 +105,27 @@ def _subsolv(
             GG = P / ux2[None, :] - Q / xl2[None, :]
             dpsidx = plam / ux2 - qlam / xl2
 
-            delx = dpsidx - epsi / (x - alfa) + epsi / (beta - x)
-            dely = c + d * y - lam - epsi / y
-            delz = a0 - float(a @ lam) - epsi / z
-            dellam = gvec - a * z - y - b + epsi / lam
+            xa_d = np.maximum(x - alfa, 1e-15)
+            bx_d = np.maximum(beta - x, 1e-15)
+            y_d = np.maximum(y, 1e-15)
+            z_d = max(z, 1e-15)
+            lam_d = np.maximum(lam, 1e-15)
+            xsi_d = np.maximum(xsi, 1e-15)
+            eta_d = np.maximum(eta, 1e-15)
+            mu_d = np.maximum(mu, 1e-15)
+            zet_d = max(zet, 1e-15)
+            s_d = np.maximum(s, 1e-15)
 
-            diagx = 2.0 * (plam / ux3 + qlam / xl3) + xsi / (x - alfa) + eta / (beta - x)
+            delx = dpsidx - epsi / xa_d + epsi / bx_d
+            dely = c + d * y - lam - epsi / y_d
+            delz = a0 - float(a @ lam) - epsi / z_d
+            dellam = gvec - a * z - y - b + epsi / lam_d
+
+            diagx = 2.0 * (plam / ux3 + qlam / xl3) + xsi / xa_d + eta / bx_d
             diagxinv = 1.0 / diagx
-            diagy = d + mu / y
+            diagy = d + mu / y_d
             diagyinv = 1.0 / diagy
-            diaglam = s / lam
+            diaglam = s / lam_d
             diaglamyi = diaglam + diagyinv
 
             # Schur-complement reduced (m+1) x (m+1) linear system (optimal for m << n)
@@ -129,32 +140,39 @@ def _subsolv(
             AA[:m, :m] = Alam
             AA[:m, m] = a
             AA[m, :m] = a
-            AA[m, m] = -zet / z
+            AA[m, m] = -zet / z_d
 
-            solut = np.linalg.solve(AA, bb)
+            try:
+                solut = np.linalg.solve(AA, bb)
+            except np.linalg.LinAlgError:
+                solut = np.linalg.lstsq(AA, bb, rcond=None)[0]
+            if not np.all(np.isfinite(solut)):
+                break
             dlam = solut[:m]
             dz = float(solut[m])
 
             dx = -(delx + dlam @ GG) * diagxinv
             dy = -(dely - dlam) * diagyinv
-            dxsi = -xsi + epsi / (x - alfa) - (xsi * dx) / (x - alfa)
-            deta = -eta + epsi / (beta - x) + (eta * dx) / (beta - x)
-            dmu = -mu + epsi / y - (mu * dy) / y
-            dzet = -zet + epsi / z - (zet * dz) / z
-            ds = -s + epsi / lam - (s * dlam) / lam
+            dxsi = -xsi + epsi / xa_d - (xsi * dx) / xa_d
+            deta = -eta + epsi / bx_d + (eta * dx) / bx_d
+            dmu = -mu + epsi / y_d - (mu * dy) / y_d
+            dzet = -zet + epsi / z_d - (zet * dz) / z_d
+            ds = -s + epsi / lam_d - (s * dlam) / lam_d
+            if not (np.all(np.isfinite(dx)) and np.all(np.isfinite(dy)) and np.all(np.isfinite(dlam))):
+                break
 
             # Fraction-to-the-boundary step length keeping all iterates strictly interior
             stmxx = max(
-                float(np.max(-1.01 * dx / (x - alfa))),
-                float(np.max(1.01 * dx / (beta - x))),
-                float(np.max(-1.01 * dy / y)),
-                -1.01 * dz / z,
-                float(np.max(-1.01 * dlam / lam)),
-                float(np.max(-1.01 * dxsi / xsi)),
-                float(np.max(-1.01 * deta / eta)),
-                float(np.max(-1.01 * dmu / mu)),
-                -1.01 * dzet / zet,
-                float(np.max(-1.01 * ds / s)),
+                float(np.max(-1.01 * dx / xa_d)),
+                float(np.max(1.01 * dx / bx_d)),
+                float(np.max(-1.01 * dy / y_d)),
+                -1.01 * dz / z_d,
+                float(np.max(-1.01 * dlam / lam_d)),
+                float(np.max(-1.01 * dxsi / xsi_d)),
+                float(np.max(-1.01 * deta / eta_d)),
+                float(np.max(-1.01 * dmu / mu_d)),
+                -1.01 * dzet / zet_d,
+                float(np.max(-1.01 * ds / s_d)),
                 1.0,
             )
             step = 1.0 / stmxx
@@ -162,6 +180,7 @@ def _subsolv(
             # Backtracking line search on KKT residual norm
             xold, yold, zold, lamold = x, y, z, lam
             xsiold, etaold, muold, zetold, sold = xsi, eta, mu, zet, s
+            resinew = residunorm
             for _ in range(50):
                 x = xold + step * dx
                 y = yold + step * dy
@@ -194,9 +213,13 @@ def _subsolv(
 
                 residu = np.concatenate([rex, rey, [rez], relam, rexsi, reeta, remu, [rezet], res])
                 resinew = float(np.linalg.norm(residu))
-                if resinew <= 2.0 * residunorm:
+                if np.isfinite(resinew) and resinew <= 2.0 * residunorm:
                     break
                 step *= 0.5
+            else:
+                x, y, z, lam = xold, yold, zold, lamold
+                xsi, eta, mu, zet, s = xsiold, etaold, muold, zetold, sold
+                break
 
             residunorm = resinew
             residumax = float(np.max(np.abs(residu)))

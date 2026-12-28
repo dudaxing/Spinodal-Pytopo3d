@@ -340,24 +340,32 @@ def _unpack_cholesky_to_C(Y: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nda
     return C, L, np.hstack([l_diag, s_diag])
 
 
-def _cholesky_jacobian_dC_dY(L: np.ndarray, exp_diag: np.ndarray) -> np.ndarray:
+def _cholesky_jacobian_dC_dY(
+    L: np.ndarray, exp_diag: np.ndarray, Y: Optional[np.ndarray] = None
+) -> np.ndarray:
     """Exact derivative dC/dY of shape (n, 9, 6, 6) for the SPD Cholesky head."""
     n = L.shape[0]
     J = np.zeros((n, 9, 6, 6), dtype=np.float64)
     # Normal block C_ab = sum_k L_ak L_bk
-    # d/dy0 (L00 = exp(y0)): dL00 = L00 -> affects (0,0), (0,1)/(1,0), (0,2)/(2,0)
+    # d/dy0 (L00 = exp(clip(y0,-8,3))): zero gradient when clipped
     l00, l11, l22 = L[:, 0, 0], L[:, 1, 1], L[:, 2, 2]
     l10, l20, l21 = L[:, 1, 0], L[:, 2, 0], L[:, 2, 1]
+    if Y is not None:
+        ml = ((Y[:, :3] > -8.0) & (Y[:, :3] < 3.0)).astype(np.float64)
+        ms = ((Y[:, 6:9] > -10.0) & (Y[:, 6:9] < 3.0)).astype(np.float64)
+    else:
+        ml = np.ones((n, 3), dtype=np.float64)
+        ms = np.ones((n, 3), dtype=np.float64)
 
     # y0 -> L00
-    J[:, 0, 0, 0] = 2.0 * l00 * l00
-    J[:, 0, 0, 1] = J[:, 0, 1, 0] = l10 * l00
-    J[:, 0, 0, 2] = J[:, 0, 2, 0] = l20 * l00
+    J[:, 0, 0, 0] = 2.0 * l00 * l00 * ml[:, 0]
+    J[:, 0, 0, 1] = J[:, 0, 1, 0] = l10 * l00 * ml[:, 0]
+    J[:, 0, 0, 2] = J[:, 0, 2, 0] = l20 * l00 * ml[:, 0]
     # y1 -> L11
-    J[:, 1, 1, 1] = 2.0 * l11 * l11
-    J[:, 1, 1, 2] = J[:, 1, 2, 1] = l21 * l11
+    J[:, 1, 1, 1] = 2.0 * l11 * l11 * ml[:, 1]
+    J[:, 1, 1, 2] = J[:, 1, 2, 1] = l21 * l11 * ml[:, 1]
     # y2 -> L22
-    J[:, 2, 2, 2] = 2.0 * l22 * l22
+    J[:, 2, 2, 2] = 2.0 * l22 * l22 * ml[:, 2]
     # y3 -> L10
     J[:, 3, 0, 1] = J[:, 3, 1, 0] = l00
     J[:, 3, 1, 1] = 2.0 * l10
@@ -369,10 +377,10 @@ def _cholesky_jacobian_dC_dY(L: np.ndarray, exp_diag: np.ndarray) -> np.ndarray:
     # y5 -> L21
     J[:, 5, 1, 2] = J[:, 5, 2, 1] = l11
     J[:, 5, 2, 2] = 2.0 * l21
-    # y6..8 -> shear diag exp(y)
-    J[:, 6, 3, 3] = exp_diag[:, 3]
-    J[:, 7, 4, 4] = exp_diag[:, 4]
-    J[:, 8, 5, 5] = exp_diag[:, 5]
+    # y6..8 -> shear diag exp(clip(y,-10,3))
+    J[:, 6, 3, 3] = exp_diag[:, 3] * ms[:, 0]
+    J[:, 7, 4, 4] = exp_diag[:, 4] * ms[:, 1]
+    J[:, 8, 5, 5] = exp_diag[:, 5] * ms[:, 2]
     return J
 
 
@@ -451,11 +459,13 @@ class SpinodoidSurrogate:
         dY = (da2_dX.reshape(4 * n, self.h2) @ self.W3).reshape(n, 4, 9)
 
         # Direct sparse Cholesky chain rule: dC_dXn (n, 4, 6, 6)
+        ml = ((Y[:, :3] > -8.0) & (Y[:, :3] < 3.0)).astype(np.float64)
+        ms = ((Y[:, 6:9] > -10.0) & (Y[:, 6:9] < 3.0)).astype(np.float64)
         l00 = L[:, 0, 0:1]; l11 = L[:, 1, 1:2]; l22 = L[:, 2, 2:3]
         l10 = L[:, 1, 0:1]; l20 = L[:, 2, 0:1]; l21 = L[:, 2, 1:2]
-        dL00 = l00 * dY[:, :, 0]
-        dL11 = l11 * dY[:, :, 1]
-        dL22 = l22 * dY[:, :, 2]
+        dL00 = (l00 * ml[:, 0:1]) * dY[:, :, 0]
+        dL11 = (l11 * ml[:, 1:2]) * dY[:, :, 1]
+        dL22 = (l22 * ml[:, 2:3]) * dY[:, :, 2]
         dL10 = dY[:, :, 3]
         dL20 = dY[:, :, 4]
         dL21 = dY[:, :, 5]
@@ -470,9 +480,9 @@ class SpinodoidSurrogate:
         c12 = l20 * dL10 + l10 * dL20 + l21 * dL11 + l11 * dL21
         dC_dXn[:, :, 1, 2] = c12; dC_dXn[:, :, 2, 1] = c12
         dC_dXn[:, :, 2, 2] = 2.0 * (l20 * dL20 + l21 * dL21 + l22 * dL22)
-        dC_dXn[:, :, 3, 3] = exp_d[:, 3:4] * dY[:, :, 6]
-        dC_dXn[:, :, 4, 4] = exp_d[:, 4:5] * dY[:, :, 7]
-        dC_dXn[:, :, 5, 5] = exp_d[:, 5:6] * dY[:, :, 8]
+        dC_dXn[:, :, 3, 3] = (exp_d[:, 3:4] * ms[:, 0:1]) * dY[:, :, 6]
+        dC_dXn[:, :, 4, 4] = (exp_d[:, 4:5] * ms[:, 1:2]) * dY[:, :, 7]
+        dC_dXn[:, :, 5, 5] = (exp_d[:, 5:6] * ms[:, 2:3]) * dY[:, :, 8]
         return C, dC_dXn
 
     def predict(
@@ -600,7 +610,7 @@ class SpinodoidSurrogate:
 
             # Analytic backprop: dLoss / dC_pred = (2/N) * w_sample * diff
             dC = (2.0 / N) * w_sample[:, None, None] * diff  # (N, 6, 6)
-            J_CY = _cholesky_jacobian_dC_dY(L, exp_d)        # (N, 9, 6, 6)
+            J_CY = _cholesky_jacobian_dC_dY(L, exp_d, Y=Y)   # (N, 9, 6, 6)
             dY = np.einsum("nij,noij->no", dC, J_CY)         # (N, 9)
 
             dW3 = a2.T @ dY + l2_reg * self.W3
@@ -705,11 +715,13 @@ class SpinodoidSurrogate:
         da2_dX = dz2_dX * da2[:, None, :]
         dY = (da2_dX.reshape(4 * n, self.h2) @ W3).reshape(n, 4, 9)
 
+        ml = ((Y[:, :3] > -8.0) & (Y[:, :3] < 3.0)).astype(cp.float64)
+        ms = ((Y[:, 6:9] > -10.0) & (Y[:, 6:9] < 3.0)).astype(cp.float64)
         l00c = l00[:, None]; l11c = l11[:, None]; l22c = l22[:, None]
         l10c = l10[:, None]; l20c = l20[:, None]; l21c = l21[:, None]
-        dL00 = l00c * dY[:, :, 0]
-        dL11 = l11c * dY[:, :, 1]
-        dL22 = l22c * dY[:, :, 2]
+        dL00 = (l00c * ml[:, 0:1]) * dY[:, :, 0]
+        dL11 = (l11c * ml[:, 1:2]) * dY[:, :, 1]
+        dL22 = (l22c * ml[:, 2:3]) * dY[:, :, 2]
         dL10 = dY[:, :, 3]
         dL20 = dY[:, :, 4]
         dL21 = dY[:, :, 5]
@@ -724,9 +736,9 @@ class SpinodoidSurrogate:
         c12 = l20c * dL10 + l10c * dL20 + l21c * dL11 + l11c * dL21
         dC[:, :, 1, 2] = c12; dC[:, :, 2, 1] = c12
         dC[:, :, 2, 2] = 2.0 * (l20c * dL20 + l21c * dL21 + l22c * dL22)
-        dC[:, :, 3, 3] = s_diag[:, 0:1] * dY[:, :, 6]
-        dC[:, :, 4, 4] = s_diag[:, 1:2] * dY[:, :, 7]
-        dC[:, :, 5, 5] = s_diag[:, 2:3] * dY[:, :, 8]
+        dC[:, :, 3, 3] = (s_diag[:, 0:1] * ms[:, 0:1]) * dY[:, :, 6]
+        dC[:, :, 4, 4] = (s_diag[:, 1:2] * ms[:, 1:2]) * dY[:, :, 7]
+        dC[:, :, 5, 5] = (s_diag[:, 2:3] * ms[:, 2:3]) * dY[:, :, 8]
         return C, dC
 
     def predict_gpu(

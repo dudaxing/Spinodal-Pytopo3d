@@ -137,19 +137,18 @@ def build_region_mask(
             m = box_mask(nelx, nely, nelz, *b)
         elif kind == "cylinder":
             ax = str(s["axis"]).lower()
+            perp_dims = {"x": (nely, nelz), "y": (nelx, nelz), "z": (nelx, nely)}
+            if ax not in perp_dims:
+                raise ValueError(f"cylinder axis must be 'x', 'y', or 'z', got {ax!r}")
+            d0, d1 = perp_dims[ax]
             if "rel_center" in s:
                 rc = [float(v) for v in s["rel_center"]]
-                if ax == "x":
-                    center = (rc[0] * nely, rc[1] * nelz)
-                    radius = float(s["rel_radius"]) * min(nely, nelz) if "rel_radius" in s else float(s["radius"])
-                elif ax == "y":
-                    center = (rc[0] * nelx, rc[1] * nelz)
-                    radius = float(s["rel_radius"]) * min(nelx, nelz) if "rel_radius" in s else float(s["radius"])
-                else:
-                    center = (rc[0] * nelx, rc[1] * nely)
-                    radius = float(s["rel_radius"]) * min(nelx, nely) if "rel_radius" in s else float(s["radius"])
+                center = (rc[0] * d0, rc[1] * d1)
             else:
                 center = [float(v) for v in s["center"]]
+            if "rel_radius" in s:
+                radius = float(s["rel_radius"]) * min(d0, d1)
+            else:
                 radius = float(s["radius"])
             span = s.get("span")
             if span is None and "rel_span" in s:
@@ -160,9 +159,11 @@ def build_region_mask(
             if "rel_center" in s:
                 rc = [float(v) for v in s["rel_center"]]
                 center = (rc[0] * nelx, rc[1] * nely, rc[2] * nelz)
-                radius = float(s["rel_radius"]) * min(dims) if "rel_radius" in s else float(s["radius"])
             else:
                 center = [float(v) for v in s["center"]]
+            if "rel_radius" in s:
+                radius = float(s["rel_radius"]) * min(dims)
+            else:
                 radius = float(s["radius"])
             m = sphere_mask(nelx, nely, nelz, center, radius)
         elif kind == "npy":
@@ -213,10 +214,14 @@ def build_bc_from_spec(
     fixed = np.zeros(ndof, dtype=bool)
     for sup in supports:
         nids = np.flatnonzero(_resolve_node_box(sup, nelx, nely, nelz))
+        if nids.size == 0:
+            raise ValueError(f"Support spec matched 0 nodes: {sup}")
         dofs = sup.get("dofs", ["x", "y", "z"])
         for d in dofs:
             axis = dof_map[str(d).lower()]
             fixed[3 * nids + axis] = True
+    if not np.any(fixed):
+        raise ValueError("Supports fixed 0 DOFs; stiffness matrix would be singular")
     freedofs0 = np.flatnonzero(~fixed)
 
     n_lc = max(len(loadcases), 1)
