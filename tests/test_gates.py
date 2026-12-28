@@ -33,6 +33,7 @@ UPGRADE_MODULES = [
     "spinodal_pytopo3d._step1_check",
     "spinodal_pytopo3d._step2_check",
     "spinodal_pytopo3d._step3_check",
+    "spinodal_pytopo3d._surrogate7d_check",
 ]
 
 

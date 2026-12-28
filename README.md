@@ -40,7 +40,7 @@ flowchart LR
 - [运行命令示例](#运行命令示例)
 - [后处理与制造导出](#后处理与制造导出)
 - [代码模块与预计算材料资产](#代码模块与预计算材料资产)
-- [自测门禁（13 项基础 + 3 项升级门禁 / pytest）](#自测门禁13-项基础--3-项升级门禁--pytest)
+- [自测门禁（13 项基础 + 4 项升级与 7D 门禁 / pytest）](#自测门禁13-项基础--4-项升级与-7d-门禁--pytest)
 
 ---
 
@@ -251,6 +251,34 @@ py -3.13 -m spinodal_pytopo3d.verify_microstructure `
 py -3.13 -m spinodal_pytopo3d.postprocess_continuous `
     spinodal_pytopo3d/results/cantilever_continuous_mma72half.npz --mirror-y `
     --dfam-audit --save-stl --slices --sample 8 --skin-cells 0.25 --use-gpu
+```
+
+### 4. 7 维旋转单胞代理模型（`--surrogate7d`）与 4 维解析旋转对比
+
+除默认的“4 维局部代理模型 + 解析 Bond 旋转”之外，仓库现提供完整的 **7 维直接旋转单胞工作流**（[`surrogate7d.py`](spinodal_pytopo3d/surrogate7d.py)、[`continuous_fea7d.py`](spinodal_pytopo3d/continuous_fea7d.py)）：在生成单胞阶段即把三维取向 `(alpha, beta, gamma)` 纳入周期 RVE 均匀化，直接学习全局各向异性 21 分量弹性矩阵 `C^H_global(rho, theta1, theta2, theta3, U)`，无需 VAE 降维：
+
+- **无奇异取向编码与精确对称性**：输入采用三个局部锥轴的向列相张量 `Q_k = u_k u_k^T`（22 维特征，消除欧拉角万向锁与四元数双覆盖），通过 6 置换 Reynolds 平均精确满足 24 元八面体轴重标不变性（误差 `3.62e-16`）；输出采用 21 参数对数对角 Cholesky 头保证严格正定（SPD），并提供对 `(rho, theta1..3, so(3) omega)` 的精确前向模式解析梯度（有限差分误差 `6.24e-10`）。
+- **数据库与精度实测**（`materials/spinodoid_db7d_n32.npz`，`N=32^3`, `k=5.5`，1,000 组训练 × 2 次实现 + 64 组独立留出旋转测试 × 4 次实现 + 未旋转对照，共 2,512 次均匀化；`hidden=(96,96)`, `wd=2e-7`）：
+  - 学习曲线：`n=250` → `5.40%`、`n=500` → `4.54%`、`n=1000` → **`4.11%`**（中位数 **`3.35%`**，接近 4 维+解析旋转的 `3.77%` 及未旋转精确单胞旋转下界 `3.54%`，4 次实现真值噪声底 `2.13%`）；
+  - 全局旋转等变偏差 `||C(Q U) - Q*C(U)||_F / ||C||_F`：均值 `3.61%` / 最大 `11.19%`（对比 4 维解析旋转精确 `~1e-16`）。
+- **同规格三维拓扑优化与全尺度微结构校核**（`36x8x16` 半域悬臂梁，`vol=0.10`，180 步 MMA+`SO(3)`，实心基准 `f0 = 11.845`）：
+
+| 材料模型 | 训练均匀化次数 | 留出旋转测试误差（均值 / 中位） | 优化预测柔度（`f/f0`） | 构型配比（`Col / Lam`） | **93.3 万 DOF 全尺度嵌入微结构 FEA 真值（3 种子）** |
+| --- | ---: | ---: | ---: | --- | ---: |
+| **4 维代理 + 解析旋转（默认）** | `438` | **`3.77%` / `2.92%`** | `12.646`（`1.068`） | `63.0% / 37.0%` | **`16.376 ± 0.117`** |
+| **7 维旋转单胞代理（`--surrogate7d`）** | `2,000` | `4.11%` / `3.35%` | `12.769`（`1.078`） | `72.6% / 27.4%` | `16.811 ± 0.137`（仅差 `+2.6%`） |
+
+![7D 旋转单胞代理模型与 4D 解析旋转全流程对比](docs/images/surrogate7d_benchmark.png)
+
+```powershell
+# 1. 构建/扩充 7D 旋转周期 RVE 数据库（前缀可复用断点续算）并训练代理模型
+py -3.13 -u -m spinodal_pytopo3d.surrogate7d build --n-train 1000 --n-test 64 --workers 24
+py -3.13 -u -m spinodal_pytopo3d.surrogate7d train
+
+# 2. 在连续角多尺度拓扑优化中启用 7D 代理模型
+py -3.13 -u -m spinodal_pytopo3d.run_continuous_spinodoid `
+    --problem cantilever --nelx 36 --nely 8 --nelz 16 --volfrac 0.10 --maxiter 180 `
+    --load tip --symmetry half-y --use-gpu --surrogate7d --tag _bench7d
 ```
 
 ---
@@ -515,7 +543,9 @@ py -3.13 -m spinodal_pytopo3d.slice_print `
 | `spinodoid_rve.py` | 参数化连续角 GRF 旋节线单胞生成器（周期 IFFT 与任意旋转）+ PyVista 三维渲染 |
 | `homogenization.py` | 3D PBC 渐近均匀化求解器（`direct` PyPardiso 与 `rfftn` 预处理 `fft_pcg`） |
 | `surrogate.py` | 断点续算并行 3D PBC 数据库采样器（`S3` 增强）+ 严格 SPD 的 `S3` 等变 MLP（含分块前向模式 BLAS 雅可比） |
+| `surrogate7d.py` | 7 维旋转周期 RVE 数据库采样器 + 严格 SPD、24 元八面体不变 7D 全局刚度代理模型（含精确 7 维解析雅可比） |
 | `continuous_fea.py` | 连续变量 `(rho, theta1..3, U)` 单/多工况 FEA（`np.bincount` + FP64 GPU PCG）、MMA+`SO(3)` 优化、无缝连续角 GRF 嵌入、二进制 STL 与 1-bit 切片导出 |
+| `continuous_fea7d.py` | 接入 `SpinodoidSurrogate7D` 的 7D 连续角多尺度有限元与交叉评估模块（`--surrogate7d`） |
 | `run_continuous_spinodoid.py` | 连续角多尺度悬臂梁（`--fig5`）、三维 MBB 与多工况弯曲+扭转基准算例命令行驱动 |
 | `render_spinodal.py` | `C^1` 方差归一化 GRF 微结构无缝渲染、`SO(3)` 镜像、去碎渣与 STL 导出 |
 | `render_streamlines.py` | 向列相平滑双向 RK4 主刚度轴流线渲染（`--mirror-y`, `--mirror-x`, `--axis-mode`） |
@@ -538,8 +568,10 @@ py -3.13 -m spinodal_pytopo3d.slice_print `
 | `spinodoid_surrogate.npz` | 默认预训练严格 SPD `S3` 等变 MLP 权重（`N=32^3`, `(40, 40)`, 测试 `R^2=0.9972`） |
 | `spinodoid_surrogate_n32.npz` | `N=32^3` `(40, 40)` 代理模型权重显式归档副本 |
 | `spinodoid_surrogate_n24.npz` | 早期 `N=24^3` `(32, 32)` 代理模型权重对照快照 |
+| `spinodoid_db7d_n32.npz` | `N=32^3` 7D 旋转周期 RVE 均匀化数据集（1,000 训练×2 + 64 旋转测试×4 + 64 未旋转对照×4，共 2,512 次求解） |
+| `spinodoid_surrogate7d.npz` | 预训练 7D 严格 SPD 八面体不变 MLP 权重（`(96, 96)`, `wd=2e-7`，留出旋转测试误差 `4.11%` / 中位 `3.35%`） |
 
-## 自测门禁（13 项基础 + 3 项升级门禁 / `pytest`）
+## 自测门禁（13 项基础 + 4 项升级与 7D 门禁 / `pytest`）
 
 ```powershell
 # 核心有限元、旋转矩阵、滤波、对称性与单类优化器门禁
@@ -559,13 +591,14 @@ py -3.13 -m spinodal_pytopo3d._homo_check
 py -3.13 -m spinodal_pytopo3d._surrogate_check
 py -3.13 -m spinodal_pytopo3d._continuous_check
 
-# Step 1–3 系统升级门禁（GPU 块预条件与断点续算 / 全 GPU 装配与宏微闭环 / 通用域、多物理场、DFAM 与流式切片）
+# Step 1–3 与 7D 旋转单胞代理模型门禁
 py -3.13 -m spinodal_pytopo3d._step1_check
 py -3.13 -m spinodal_pytopo3d._step2_check
 py -3.13 -m spinodal_pytopo3d._step3_check
+py -3.13 -m spinodal_pytopo3d._surrogate7d_check
 
-# 或通过 pytest 一键运行全部 16 项门禁
+# 或通过 pytest 一键运行全部 17 项门禁
 pytest
 ```
 
-全部 16 套自测脚本覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理雅可比、单/多工况 6 场连续 FEA 灵敏度、连续角 GRF 实体体积守恒验证，以及 Step 1–3 新增的 3x3 节点块 Jacobi GPU 求解器、原子断点续算、全 GPU 驻留装配/灵敏度、GPU 3D FFT 均匀化、向列相 `SO(3)` 空间正则与黎曼动量、无矩阵 27 点 H8 微结构闭环校核、通用障碍域、热-力耦合多尺度优化、精确伴随 P-norm 应力双约束 MMA、DFAM 可打印性审计与连续角流式 1-bit 切片一致性验证。
+全部 17 套自测脚本覆盖了 H8 单元等价性、Voigt/Bond 四阶张量旋转、组装杆件解析解、比特级镜像对称密度滤波、半域/四分之一对称一致性、无万向锁 `so(3)` 李代数导数、Svanberg MMA KKT 收敛性、5 门禁 3D PBC 均匀化、严格 SPD + `S3` 等变 4D 代理雅可比、单/多工况 6 场连续 FEA 灵敏度、连续角 GRF 实体体积守恒验证、Step 1–3 新增的 GPU 全驻留求解/宏微闭环/多物理场/DFAM/流式切片验证，以及 7D 旋转单胞代理模型的 24 元八面体不变性、7 维解析雅可比与有限元灵敏度验证。

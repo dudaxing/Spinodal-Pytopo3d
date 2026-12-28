@@ -195,8 +195,7 @@ def run(args):
         )
 
     H, Hs = build_filter_fast(nx, ny, nz, rmin, mirror_y0=mirror_y0, mirror_x0=mirror_x0)
-    fea = ContinuousSpinodoidFEA(
-        nx, ny, nz, F, free, H, Hs,
+    fea_kwargs = dict(
         surrogate=args.surrogate or DEFAULT_SURROGATE_PATH,
         use_pardiso=not args.no_pardiso,
         use_gpu=args.use_gpu,
@@ -204,6 +203,17 @@ def run(args):
         gpu_precond=args.gpu_precond,
         load_weights=custom_weights,
     )
+    if args.surrogate7d:
+        if args.max_stress is not None:
+            raise SystemExit("--max-stress is not yet supported with the 7D surrogate (--surrogate7d)")
+        from spinodal_pytopo3d.continuous_fea7d import ContinuousSpinodoidFEA7D
+        from spinodal_pytopo3d.surrogate7d import DEFAULT_SURROGATE7D_PATH
+        s7_path = DEFAULT_SURROGATE7D_PATH if args.surrogate7d == "default" else args.surrogate7d
+        fea = ContinuousSpinodoidFEA7D(nx, ny, nz, F, free, H, Hs, surrogate7d=s7_path, **fea_kwargs)
+        print(f"[cont] material model: 7D rotated-RVE surrogate ({s7_path})", flush=True)
+    else:
+        fea = ContinuousSpinodoidFEA(nx, ny, nz, F, free, H, Hs, **fea_kwargs)
+    material_model = "7d" if args.surrogate7d else "4d"
     if fea.n_lc > 1 and custom_weights is None:
         from spinodal_pytopo3d.spinodal_fea import SpinodalParams
         z_bal = np.full(fea.nele, min(args.volfrac, 1.0))
@@ -299,6 +309,7 @@ def run(args):
             symmetry=np.array(sym),
             problem=np.array(args.problem),
             load=np.array(load_kind),
+            material_model=np.array(material_model),
             mode=np.array(mode),
             nelx=nx, nely=ny, nelz=nz, volfrac=args.volfrac,
         )
@@ -354,6 +365,9 @@ def build_argparser():
                    help="Adv.Mater.2022 Fig.5 setup (rmin=nelx/36, proportional p=[1..3] continuation, multiplicative beta->25)")
     p.add_argument("--no-filter-theta", action="store_true")
     p.add_argument("--surrogate", default=None)
+    p.add_argument("--surrogate7d", nargs="?", const="default", default=None,
+                   help="use the 7D rotated-RVE surrogate C(rho, theta, U) instead of 4D + analytic "
+                        "rotation (optional path; default materials/spinodoid_surrogate7d.npz)")
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--no-pardiso", action="store_true")
     p.add_argument("--use-gpu", action="store_true")
