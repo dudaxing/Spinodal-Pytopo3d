@@ -169,6 +169,7 @@ def generate_spinodoid_rve(
     leakage: float = 0.15,
     periodic: bool = True,
     exact_density: bool = True,
+    smooth_cone: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Generate a 3D spinodoid unit cell on [0, 1)^3.
 
@@ -218,26 +219,43 @@ def generate_spinodoid_rve(
         # Strictly triply-periodic GRF via 3D inverse real FFT (O(N^3 log N) — ultra fast!)
         # Build exact integer reciprocal lattice shell and assign cone + leakage amplitudes
         m_vecs, u_vecs = _periodic_lattice_shell(k_center=wavenumber, k_halfwidth=max(0.8, 0.25 * wavenumber))
-        in_cone = _in_cone_mask(u_vecs, theta1_deg, theta2_deg, theta3_deg)
-
+        u_eval = u_vecs
         # If a nonzero rotation is requested with periodic=True, rotate test unit
         # vectors back to local frame (u_loc = U^T u_glob) to classify cones on
         # the periodic lattice! Exact for 90-deg rotations, approximate for oblique.
         if abs(alpha) > 1e-12 or abs(beta) > 1e-12 or abs(gamma) > 1e-12:
             U = sm.euler_to_rot3([alpha], [beta], [gamma])[0]
-            u_loc = u_vecs @ U
-            in_cone = _in_cone_mask(u_loc, theta1_deg, theta2_deg, theta3_deg)
+            u_eval = u_vecs @ U
 
-        n_in = int(in_cone.sum())
         n_tot = len(u_vecs)
-        # Weight each integer mode so total power fraction is (1-leakage) in-cone + leakage uniform
-        # (smoothly reduces to uniform power when all modes are in-cone or n_in == 0).
-        if n_in == 0 or n_in == n_tot:
-            amp = np.ones(n_tot, dtype=np.float64)
+        if smooth_cone > 0.0:
+            av = np.abs(u_eval)
+            comp_prod = np.ones(n_tot, dtype=np.float64)
+            for axis, deg in enumerate((theta1_deg, theta2_deg, theta3_deg)):
+                if deg <= 0.25:
+                    continue
+                gate = min(deg / 5.0, 1.0)
+                cos_t = math.cos(math.radians(min(deg, 90.0)))
+                s = gate / (1.0 + np.exp(-np.clip((av[:, axis] - cos_t) / float(smooth_cone), -30.0, 30.0)))
+                comp_prod *= (1.0 - s)
+            ind = 1.0 - comp_prod
+            s_ind = float(np.sum(ind))
+            if s_ind < 1e-8:
+                amp = np.ones(n_tot, dtype=np.float64)
+            else:
+                var_w = (leakage / n_tot) + (1.0 - leakage) * (ind / s_ind)
+                amp = np.sqrt(var_w)
         else:
-            # Variance density: P(mode) = (1 - leakage)/n_in [if in_cone] + leakage/n_tot
-            var_w = (leakage / n_tot) + np.where(in_cone, (1.0 - leakage) / n_in, 0.0)
-            amp = np.sqrt(var_w)
+            in_cone = _in_cone_mask(u_eval, theta1_deg, theta2_deg, theta3_deg)
+            n_in = int(in_cone.sum())
+            # Weight each integer mode so total power fraction is (1-leakage) in-cone + leakage uniform
+            # (smoothly reduces to uniform power when all modes are in-cone or n_in == 0).
+            if n_in == 0 or n_in == n_tot:
+                amp = np.ones(n_tot, dtype=np.float64)
+            else:
+                # Variance density: P(mode) = (1 - leakage)/n_in [if in_cone] + leakage/n_tot
+                var_w = (leakage / n_tot) + np.where(in_cone, (1.0 - leakage) / n_in, 0.0)
+                amp = np.sqrt(var_w)
 
         # Populate Hermitian-symmetric Fourier spectrum -> exact periodic sum of cosines!
         spec = np.zeros((N, N, N), dtype=np.complex128)

@@ -496,6 +496,8 @@ class ContinuousOptOptions:
     angle_subiters: int = 10
     angle_period: int = 25
     angle_phase_iter: Optional[int] = None
+    angle_late_subiters: int = 0       # gentle SO(3) refinement sub-iters during beta ramp
+    angle_late_scale: float = 0.35     # step multiplier for late-stage SO(3) refinement
     orient_reg: float = 0.0            # nematic SO(3) spatial smoothness weight (0=off)
     orient_momentum: float = 0.0       # Riemannian heavy-ball momentum in [0, 0.95)
     passive_z: Optional[np.ndarray] = None
@@ -513,7 +515,8 @@ class ContinuousOptOptions:
 
 def _angle_subiterations_cont(fea: ContinuousSpinodoidFEA, z, Frac, t1, t2, t3,
                               U_rot, params, so3_sub, obj0, opt: ContinuousOptOptions,
-                              lam_stress: float = 0.0):
+                              lam_stress: float = 0.0,
+                              n_subiters: Optional[int] = None):
     cache = fea.macro_material_cache_cont(
         z, Frac, t1, t2, t3, params, filter_theta=opt.filter_theta
     )
@@ -521,7 +524,8 @@ def _angle_subiterations_cont(fea: ContinuousSpinodoidFEA, z, Frac, t1, t2, t3,
     active = rho_bar > 0.1
     use_stress = bool(opt.max_stress is not None and opt.max_stress > 0.0)
     so3_sub.reset_scale()
-    for _ in range(opt.angle_subiters):
+    n_run = opt.angle_subiters if n_subiters is None else int(n_subiters)
+    for _ in range(n_run):
         o = fea.analyze_continuous(
             z, Frac, t1, t2, t3, params, U_rot, cache=cache, filter_theta=opt.filter_theta
         )
@@ -754,18 +758,24 @@ def optimize_continuous(fea: ContinuousSpinodoidFEA, opt: ContinuousOptOptions) 
                 params.beta = min(params.beta * opt.beta_growth, opt.beta_max)
 
         # Dedicated SO(3) orientation alignment sub-iterations
-        if (opt.angle_subiters > 0 and opt.move_angle > 0
-                and it > 0 and it % opt.angle_period == 0
-                and it < angle_end and obj0 is not None):
-            lam_s_sub = (
-                max(float(mma.last_lam[1]), 0.0) / 10.0
-                if (use_stress and mma.last_lam is not None and mma.last_lam.size >= 2)
-                else 0.0
-            )
-            U_rot = _angle_subiterations_cont(
-                fea, z, Frac, t1, t2, t3, U_rot, params, so3_sub, obj0, opt,
-                lam_stress=lam_s_sub,
-            )
+        if (opt.move_angle > 0 and it > 0 and it % opt.angle_period == 0 and obj0 is not None):
+            n_sub = opt.angle_subiters if it < angle_end else opt.angle_late_subiters
+            if n_sub > 0:
+                lam_s_sub = (
+                    max(float(mma.last_lam[1]), 0.0) / 10.0
+                    if (use_stress and mma.last_lam is not None and mma.last_lam.size >= 2)
+                    else 0.0
+                )
+                prev_mv = so3_sub.move_angle
+                if it >= angle_end:
+                    so3_sub.move_angle = opt.move_angle * opt.angle_late_scale
+                try:
+                    U_rot = _angle_subiterations_cont(
+                        fea, z, Frac, t1, t2, t3, U_rot, params, so3_sub, obj0, opt,
+                        lam_stress=lam_s_sub, n_subiters=n_sub,
+                    )
+                finally:
+                    so3_sub.move_angle = prev_mv
 
         out = fea.analyze_continuous(
             z, Frac, t1, t2, t3, params, U_rot, filter_theta=opt.filter_theta

@@ -454,14 +454,24 @@ class SpinodoidSurrogate7D:
                  meta=np.array(json.dumps(self.meta)))
 
     @classmethod
-    def load(cls, path: str | Path) -> "SpinodoidSurrogate7D":
-        d = np.load(path, allow_pickle=False)
-        m = cls(hidden=(int(d["h1"]), int(d["h2"])), seed=int(d["seed"]))
-        m.W1, m.b1, m.W2, m.b2, m.W3, m.b3 = (np.array(d[k], dtype=np.float64)
-                                              for k in ("W1", "b1", "W2", "b2", "W3", "b3"))
-        m.scale = float(d["scale"])
-        m.meta = json.loads(str(d["meta"])) if "meta" in d.files else {}
-        return m
+    def load(cls, path: str | Path):
+        with np.load(path, allow_pickle=False) as d:
+            arch = str(d["arch"]) if "arch" in d.files else "global_mlp_v1"
+            if arch == "local_residual_v2":
+                from .surrogate7d_v2 import LocalResidualSurrogate7D
+                return LocalResidualSurrogate7D.from_state_dict({k: d[k] for k in d.files})
+            if arch == "ensemble_v1":
+                from .surrogate7d_v2 import EnsembleSurrogate7D
+                return EnsembleSurrogate7D.load(path)
+            m = cls(hidden=(int(d["h1"]), int(d["h2"])), seed=int(d["seed"]))
+            m.W1, m.b1, m.W2, m.b2, m.W3, m.b3 = (np.array(d[k], dtype=np.float64)
+                                                  for k in ("W1", "b1", "W2", "b2", "W3", "b3"))
+            m.scale = float(d["scale"])
+            m.meta = json.loads(str(d["meta"])) if "meta" in d.files else {}
+            return m
+
+
+from .surrogate7d_v2 import EnsembleSurrogate7D, LocalResidualSurrogate7D, cubic_features_7d  # noqa: E402,F401
 
 
 def rel_frob(A: np.ndarray, B: np.ndarray) -> np.ndarray:
@@ -483,9 +493,48 @@ def _haar_rotation(rng: np.random.Generator) -> np.ndarray:
     ])
 
 
-def sample_design_7d(i: int, seed: int, sum_min: float = 25.0):
-    """Deterministic per-index design point (prefix-stable when n grows)."""
+def sample_design_7d(i: int, seed: int, sum_min: float = 25.0, sampling: str = "legacy",
+                     smooth_cone: float = 0.0):
+    """Deterministic per-index design point (prefix-stable when n grows).
+
+    `sampling="opt_focused"` concentrates samples on the sharp lamellar/columnar
+    cone boundaries and both low/high density ends where topology optimization
+    actively operates, while preserving full simplex coverage. When
+    `smooth_cone <= 0.0` (hard-cone periodic lattice), near-zero cone angles in
+    the `(0.25, 12)` deg gap are avoided because discrete lattice quantization
+    over-predicts stiffness relative to the continuous smooth-cone embedding.
+    """
     rng = np.random.default_rng([int(seed), int(i)])
+    if sampling == "opt_focused":
+        u_rho = rng.random()
+        if u_rho < 0.30:
+            rho = float(rng.uniform(0.30, 0.45))
+        elif u_rho < 0.70:
+            rho = float(rng.uniform(0.55, 0.70))
+        else:
+            rho = float(rng.uniform(0.45, 0.55))
+        while True:
+            mode = rng.random()
+            if mode < 0.10:
+                t = rng.permutation(np.array(_CLASSIC[int(rng.integers(4))]))
+            elif mode < 0.25:
+                # Sharp pure lamellar (2 zero angles)
+                t = rng.permutation(np.array([0.0, 0.0, rng.uniform(25.0, 60.0)]))
+            elif mode < 0.50:
+                # Sharp pure columnar (1 zero angle)
+                t = rng.permutation(np.array([0.0, rng.uniform(15.0, 55.0), rng.uniform(15.0, 55.0)]))
+            elif mode < 0.62 and smooth_cone > 0.0:
+                # Near-boundary lamellar/columnar (only when smooth_cone matches embedding!)
+                if rng.random() < 0.5:
+                    t = rng.permutation(np.array([rng.uniform(0.0, 6.0), rng.uniform(0.0, 6.0), rng.uniform(25.0, 55.0)]))
+                else:
+                    t = rng.permutation(np.array([rng.uniform(0.0, 6.0), rng.uniform(15.0, 55.0), rng.uniform(15.0, 55.0)]))
+            else:
+                t = rng.uniform(15.0 if smooth_cone <= 0.0 else 0.0, 90.0, size=3)
+            if float(np.sum(t)) >= sum_min:
+                break
+        return rho, np.asarray(t, dtype=np.float64), _haar_rotation(rng)
+
     rho = float(rng.uniform(0.3, 0.7))
     while True:
         mode = rng.random()
@@ -503,7 +552,11 @@ def sample_design_7d(i: int, seed: int, sum_min: float = 25.0):
 
 
 def _rve_worker(task):
-    (gname, i, r, rho, t, U, seed, res, k, leak, E_void, tol) = task
+    if len(task) == 12:
+        (gname, i, r, rho, t, U, seed, res, k, leak, E_void, tol) = task
+        solver, smooth_cone = "fft_pcg", 0.0
+    else:
+        (gname, i, r, rho, t, U, seed, res, k, leak, E_void, tol, solver, smooth_cone) = task
     from .homogenization import homogenize_rve
     from .spinodoid_rve import generate_spinodoid_rve
     a, b, g = (float(v[0]) for v in sm.rot3_to_euler(U[None]))
@@ -513,9 +566,9 @@ def _rve_worker(task):
     _, vox = generate_spinodoid_rve(
         rho, float(t[0]), float(t[1]), float(t[2]), alpha=a, beta=b, gamma=g,
         resolution=res, wavenumber=k, seed=seed, leakage=leak,
-        periodic=True, exact_density=True,
+        periodic=True, exact_density=True, smooth_cone=smooth_cone,
     )
-    C = homogenize_rve(vox, E_solid=1.0, nu=0.3, E_void=E_void, solver="fft_pcg",
+    C = homogenize_rve(vox, E_solid=1.0, nu=0.3, E_void=E_void, solver=solver,
                        tol=tol, maxiter=400)
     return gname, i, r, 0.5 * (C + C.T)
 
@@ -524,25 +577,32 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
                train_reps: int = 2, test_reps: int = 4, resolution: int = 32,
                wavenumber: float = 5.5, leakage: float = 0.15, E_void: float = 1e-4,
                tol: float = 1e-6, workers: Optional[int] = None, seed: int = 2027,
-               log_every: int = 25) -> Dict:
+               log_every: int = 25, solver: str = "fft_pcg",
+               low_rho_reps: Optional[int] = None, low_rho_cutoff: float = 0.45,
+               sampling: str = "legacy", smooth_cone: float = 0.0) -> Dict:
     """Homogenize rotated periodic RVEs for the 7D database (checkpointed, resumable,
     and prefix-extendable: growing `n_train` reuses all finished samples).
 
     Groups: `train` (rotated), `test` (rotated, held out) and `test_unrot`
     (the same test designs at U = I, for the analytic-rotation oracle).
+    Supports `solver="fft_pcg_gpu"` (in-process CuPy GPU FFT-PCG), extra
+    realizations for low-density samples (`low_rho_reps`), and
+    `sampling="opt_focused"` for boundary-enriched training coverage.
     """
     out = Path(out_npz)
     out.parent.mkdir(parents=True, exist_ok=True)
     ckpt = out.with_name(out.stem + ".ckpt.npz")
+    max_tr_reps = max(int(train_reps), int(low_rho_reps or train_reps))
     gdef = {
-        "train": (n_train, train_reps, seed, True),
+        "train": (n_train, max_tr_reps, seed, True),
         "test": (n_test, test_reps, seed + 7919, True),
         "test_unrot": (n_test, test_reps, seed + 7919, False),
     }
     gid = {"train": 1, "test": 2, "test_unrot": 3}
-    designs, C_g, done_g = {}, {}, {}
+    designs, C_g, done_g, valid_g = {}, {}, {}, {}
     for g, (n, reps, gseed, rotated) in gdef.items():
-        pts = [sample_design_7d(i, gseed) for i in range(n)]
+        g_samp = sampling if g == "train" else "legacy"
+        pts = [sample_design_7d(i, gseed, sampling=g_samp, smooth_cone=smooth_cone) for i in range(n)]
         X = np.array([[p[0], *p[1]] for p in pts]) if n else np.zeros((0, 4))
         if rotated:
             Us = np.array([p[2] for p in pts]) if n else np.zeros((0, 3, 3))
@@ -551,6 +611,14 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
         designs[g] = (X, Us)
         C_g[g] = np.zeros((n, reps, 6, 6))
         done_g[g] = np.zeros((n, reps), dtype=bool)
+        if g == "train" and low_rho_reps is not None and low_rho_reps > train_reps:
+            v = np.zeros((n, reps), dtype=bool)
+            for i in range(n):
+                n_rep_i = int(low_rho_reps) if float(X[i, 0]) <= float(low_rho_cutoff) else int(train_reps)
+                v[i, :n_rep_i] = True
+            valid_g[g] = v
+        else:
+            valid_g[g] = np.ones((n, reps), dtype=bool)
     meta_ckpt = dict(
         resolution=int(resolution),
         wavenumber=float(wavenumber),
@@ -576,29 +644,30 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
             for g in gdef:
                 if f"C_{g}" in ck.files:
                     Cold, dold = ck[f"C_{g}"], ck[f"done_{g}"]
-                    if Cold.shape[1] == C_g[g].shape[1]:
-                        m = min(Cold.shape[0], C_g[g].shape[0])
-                        C_g[g][:m] = Cold[:m]
-                        done_g[g][:m] = dold[:m]
-        print(f"[db7d] resumed " + ", ".join(f"{g}={int(done_g[g].sum())}/{done_g[g].size}"
-                                             for g in gdef), flush=True)
+                    m = min(Cold.shape[0], C_g[g].shape[0])
+                    r_m = min(Cold.shape[1], C_g[g].shape[1])
+                    C_g[g][:m, :r_m] = Cold[:m, :r_m]
+                    done_g[g][:m, :r_m] = dold[:m, :r_m]
+        print(f"[db7d] resumed " + ", ".join(
+            f"{g}={int((done_g[g] & valid_g[g]).sum())}/{int(valid_g[g].sum())}" for g in gdef
+        ), flush=True)
 
     tasks = []
     for g, (n, reps, gseed, rotated) in gdef.items():
         X, Us = designs[g]
         for i in range(n):
             for r in range(reps):
-                if done_g[g][i, r]:
+                if (not valid_g[g][i, r]) or done_g[g][i, r]:
                     continue
                 U = Us[i] if rotated else np.eye(3)
                 rseed = int((gid[g] * 1_000_003 + 101 * i + 7 * r + seed) % (2 ** 31 - 1))
                 tasks.append((g, i, r, float(X[i, 0]), X[i, 1:4].copy(), U.copy(), rseed,
-                              resolution, wavenumber, leakage, E_void, tol))
-    n_tot = sum(d.size for d in done_g.values())
+                              resolution, wavenumber, leakage, E_void, tol, solver, float(smooth_cone)))
+    n_tot = int(sum(v.sum() for v in valid_g.values()))
     n_done0 = n_tot - len(tasks)
     workers = int(workers or max(1, (os.cpu_count() or 2) - 4))
     print(f"[db7d] {len(tasks)} homogenizations pending ({n_done0}/{n_tot} done) | "
-          f"N={resolution}^3, k={wavenumber}, workers={workers}", flush=True)
+          f"N={resolution}^3, k={wavenumber}, solver={solver}, workers={workers}", flush=True)
 
     def _save_ckpt():
         tmp = ckpt.with_name(ckpt.stem + ".tmp.npz")
@@ -612,38 +681,62 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
 
     t0 = time.perf_counter()
     if tasks:
-        old_env = {k: os.environ.get(k) for k in _THREAD_VARS}
-        for k in _THREAD_VARS:
-            os.environ[k] = "1"
-        try:
-            with ProcessPoolExecutor(max_workers=workers) as ex:
-                futs = [ex.submit(_rve_worker, t) for t in tasks]
-                for cnt, f in enumerate(as_completed(futs), start=1):
-                    g, i, r, Cm = f.result()
-                    C_g[g][i, r] = Cm
-                    done_g[g][i, r] = True
-                    if cnt % log_every == 0 or cnt == len(tasks):
-                        _save_ckpt()
-                        el = time.perf_counter() - t0
-                        eta = el / cnt * (len(tasks) - cnt)
-                        print(f"[db7d] {n_done0 + cnt:6d}/{n_tot} | {el:8.1f}s | ETA {eta:8.1f}s",
-                              flush=True)
-        finally:
-            for k, v in old_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        if solver == "fft_pcg_gpu":
+            # In-process GPU FFT-PCG reuses compiled CuPy FFT plans & device tables
+            for cnt, t in enumerate(tasks, start=1):
+                g, i, r, Cm = _rve_worker(t)
+                C_g[g][i, r] = Cm
+                done_g[g][i, r] = True
+                if cnt % log_every == 0 or cnt == len(tasks):
+                    _save_ckpt()
+                    el = time.perf_counter() - t0
+                    eta = el / cnt * (len(tasks) - cnt)
+                    print(f"[db7d:gpu] {n_done0 + cnt:6d}/{n_tot} | {el:8.1f}s | ETA {eta:8.1f}s",
+                          flush=True)
+        else:
+            old_env = {k: os.environ.get(k) for k in _THREAD_VARS}
+            for k in _THREAD_VARS:
+                os.environ[k] = "1"
+            try:
+                with ProcessPoolExecutor(max_workers=workers) as ex:
+                    futs = [ex.submit(_rve_worker, t) for t in tasks]
+                    for cnt, f in enumerate(as_completed(futs), start=1):
+                        g, i, r, Cm = f.result()
+                        C_g[g][i, r] = Cm
+                        done_g[g][i, r] = True
+                        if cnt % log_every == 0 or cnt == len(tasks):
+                            _save_ckpt()
+                            el = time.perf_counter() - t0
+                            eta = el / cnt * (len(tasks) - cnt)
+                            print(f"[db7d] {n_done0 + cnt:6d}/{n_tot} | {el:8.1f}s | ETA {eta:8.1f}s",
+                                  flush=True)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
     _save_ckpt()
 
     payload = dict(resolution=resolution, wavenumber=wavenumber, leakage=leakage,
-                   E_void=E_void, seed=seed, train_reps=train_reps, test_reps=test_reps)
+                   E_void=E_void, seed=seed, train_reps=train_reps, test_reps=test_reps,
+                   sampling=np.array(sampling), smooth_cone=float(smooth_cone))
     for g in gdef:
         X, Us = designs[g]
         payload[f"X_{g}"] = X
         payload[f"U_{g}"] = Us
         payload[f"C_{g}_reps"] = C_g[g]
-        payload[f"C_{g}"] = C_g[g].mean(axis=1) if C_g[g].shape[0] else C_g[g][:, 0]
+        if C_g[g].shape[0]:
+            v = valid_g[g]
+            cnt_i = np.maximum(v.sum(axis=1), 1)
+            C_mean = np.sum(C_g[g] * v[:, :, None, None], axis=1) / cnt_i[:, None, None]
+            payload[f"C_{g}"] = C_mean
+            if g == "train":
+                payload["train_reps_per_point"] = cnt_i.astype(np.int32)
+        else:
+            payload[f"C_{g}"] = C_g[g][:, 0]
+            if g == "train":
+                payload["train_reps_per_point"] = np.zeros(0, dtype=np.int32)
     np.savez(out, **payload)
     if ckpt.exists():
         ckpt.unlink()
@@ -651,40 +744,379 @@ def build_db7d(out_npz: str | Path = DEFAULT_DB7D_PATH, n_train: int = 1000, n_t
     return payload
 
 
+def _fps_select_7d(X_cand: np.ndarray, U_cand: np.ndarray, k: int,
+                   scores: Optional[np.ndarray] = None, seed: int = 0) -> np.ndarray:
+    """Farthest-Point Sampling in octahedral-invariant 7D feature space
+    (rho, sorted theta, sorted cubic invariants) with optional uncertainty boost."""
+    n = X_cand.shape[0]
+    if k >= n:
+        return np.arange(n, dtype=np.int64)
+    th_s = np.sort(X_cand[:, 1:4], axis=1) / 90.0
+    p4 = np.sort(np.sum(U_cand ** 4, axis=1), axis=1)
+    feat = np.column_stack([(X_cand[:, 0] - 0.3) / 0.4, 1.5 * th_s, 0.8 * p4])
+    rng = np.random.default_rng(seed)
+    first = int(np.argmax(scores)) if scores is not None else int(rng.integers(n))
+    chosen = [first]
+    min_d2 = np.sum((feat - feat[first]) ** 2, axis=1)
+    min_d2[first] = -1.0
+    s_wt = (1.0 + scores / max(float(np.median(scores)), 1e-9)) if scores is not None else None
+    for _ in range(1, k):
+        crit = min_d2 * s_wt if s_wt is not None else min_d2
+        nxt = int(np.argmax(crit))
+        chosen.append(nxt)
+        d2 = np.sum((feat - feat[nxt]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2)
+        min_d2[nxt] = -1.0
+    return np.asarray(chosen, dtype=np.int64)
+
+
+_OPT_ANCHORS_THETA = (
+    (0.0, 0.0, 30.0), (0.0, 0.0, 45.0), (0.0, 0.0, 60.0),
+    (0.0, 15.0, 20.0), (0.0, 15.0, 25.0), (0.0, 15.0, 35.0),
+    (0.0, 25.0, 25.0), (0.0, 30.0, 30.0), (0.0, 45.0, 45.0),
+    (15.0, 30.0, 45.0), (30.0, 30.0, 30.0), (90.0, 90.0, 90.0),
+)
+
+
+def enrich_db7d_from_designs(
+    base_db: str | Path,
+    design_npzs: Sequence[str | Path],
+    out_db: str | Path,
+    n_add: int = 250,
+    reps: int = 4,
+    solver: str = "fft_pcg_gpu",
+    workers: Optional[int] = None,
+    seed: int = 3031,
+    tol: float = 1e-6,
+    log_every: int = 25,
+    uncertainty_model: Optional[str | Path] = None,
+    n_extra_boundary: int = 0,
+    anchor_rotations: int = 0,
+    smooth_cone: Optional[float] = None,
+    rehomogenize_gap_smooth_cone: float = 0.0,
+) -> Dict:
+    """Active-learning enrichment of a 7D database from actual optimization
+    design trajectories (plus optional opt_focused boundary samples and rotated
+    density/morphology corner anchors).
+
+    Set `smooth_cone=0.04` (matching `continuous_fea._cone_amplitudes`) and/or
+    `rehomogenize_gap_smooth_cone=0.04` to close the small-angle `(0.25, 15)` deg
+    RVE-to-embedding physics gap across the full training set.
+
+    Preserves the base database's held-out `test` and `test_unrot` sets
+    bit-for-bit so test accuracy comparisons are strictly apples-to-apples.
+    """
+    import multiprocessing as mp
+
+    with np.load(base_db) as d0:
+        base = {k: d0[k].copy() for k in d0.files}
+
+    resolution = int(base["resolution"])
+    wavenumber = float(base["wavenumber"])
+    leakage = float(base["leakage"])
+    E_void = float(base["E_void"])
+    sc_val = (
+        float(smooth_cone)
+        if smooth_cone is not None
+        else (float(base["smooth_cone"]) if "smooth_cone" in base else 0.0)
+    )
+
+    X_pool, U_pool = [], []
+    for p in design_npzs:
+        with np.load(p) as dd:
+            sol = dd["rho_bar"] >= 0.5
+            if not np.any(sol):
+                sol = dd["rho_bar"] >= np.median(dd["rho_bar"])
+            Fr = np.clip(dd["Frac"][sol], 0.30, 0.70)
+            t1 = np.clip(dd["theta1"][sol], 0.0, 90.0)
+            t2 = np.clip(dd["theta2"][sol], 0.0, 90.0)
+            t3 = np.clip(dd["theta3"][sol], 0.0, 90.0)
+            U = sm.euler_to_rot3(dd["alpha"][sol], dd["beta"][sol], dd["gamma"][sol])
+            X_pool.append(np.column_stack([Fr, t1, t2, t3]))
+            U_pool.append(U)
+    X_sel_list, U_sel_list = [], []
+    if X_pool and n_add > 0:
+        Xc = np.vstack(X_pool)
+        Uc = np.vstack(U_pool)
+        scores = None
+        if uncertainty_model is not None:
+            um = SpinodoidSurrogate7D.load(uncertainty_model)
+            if hasattr(um, "uncertainty"):
+                scores = um.uncertainty(Xc[:, 0], Xc[:, 1:4], Uc)
+        idx = _fps_select_7d(Xc, Uc, int(n_add), scores=scores, seed=seed)
+        X_sel_list.append(Xc[idx])
+        U_sel_list.append(Uc[idx])
+
+    if anchor_rotations > 0:
+        arng = np.random.default_rng(seed + 1777)
+        xa, ua = [], []
+        for rho_a in (0.30, 0.38, 0.50, 0.62, 0.70):
+            for th_a in _OPT_ANCHORS_THETA:
+                for _ in range(int(anchor_rotations)):
+                    tp = arng.permutation(np.array(th_a, dtype=np.float64))
+                    xa.append([rho_a, tp[0], tp[1], tp[2]])
+                    ua.append(_haar_rotation(arng))
+        X_sel_list.append(np.asarray(xa, dtype=np.float64))
+        U_sel_list.append(np.asarray(ua, dtype=np.float64))
+
+    if n_extra_boundary > 0:
+        pts = [
+            sample_design_7d(i, seed + 9001, sampling="opt_focused", smooth_cone=sc_val)
+            for i in range(int(n_extra_boundary))
+        ]
+        X_sel_list.append(np.array([[p[0], *p[1]] for p in pts], dtype=np.float64))
+        U_sel_list.append(np.array([p[2] for p in pts], dtype=np.float64))
+
+    if not X_sel_list:
+        raise ValueError("No enrichment points selected (provide design_npzs, anchor_rotations, or n_extra_boundary)")
+
+    X_add = np.vstack(X_sel_list)
+    U_add = np.vstack(U_sel_list)
+    n_new = X_add.shape[0]
+    reps = int(reps)
+
+    out = Path(out_db)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ckpt = out.with_name(out.stem + ".enrich.ckpt.npz")
+    C_add_reps = np.zeros((n_new, reps, 6, 6), dtype=np.float64)
+    done_add = np.zeros((n_new, reps), dtype=bool)
+    meta_ck = dict(n_new=n_new, reps=reps, resolution=resolution, wavenumber=wavenumber, seed=int(seed))
+    if ckpt.exists():
+        with np.load(ckpt) as ck:
+            if all(ck[k].item() == v for k, v in meta_ck.items() if k in ck.files):
+                C_add_reps[:] = ck["C_add_reps"]
+                done_add[:] = ck["done_add"]
+                print(f"[enrich] resumed {int(done_add.sum())}/{done_add.size} solves", flush=True)
+
+    tasks = []
+    for i in range(n_new):
+        for r in range(reps):
+            if done_add[i, r]:
+                continue
+            rseed = int((5_000_011 + 131 * i + 17 * r + seed) % (2 ** 31 - 1))
+            tasks.append(("enrich", i, r, float(X_add[i, 0]), X_add[i, 1:4].copy(), U_add[i].copy(),
+                          rseed, resolution, wavenumber, leakage, E_void, tol, solver, sc_val))
+
+    def _save_ck():
+        tmp = ckpt.with_name(ckpt.stem + ".tmp.npz")
+        np.savez(tmp, **meta_ck, C_add_reps=C_add_reps, done_add=done_add)
+        os.replace(tmp, ckpt)
+
+    t0 = time.perf_counter()
+    workers_i = int(workers) if workers is not None else (1 if solver == "fft_pcg_gpu" else max(1, (os.cpu_count() or 2) - 4))
+    print(f"[enrich] {len(tasks)} pending solves for {n_new} active points x {reps} reps "
+          f"(N={resolution}^3, k={wavenumber}, solver={solver}, workers={workers_i})", flush=True)
+    if tasks:
+        if workers_i <= 1:
+            for cnt, t in enumerate(tasks, start=1):
+                _, i, r, Cm = _rve_worker(t)
+                C_add_reps[i, r] = Cm
+                done_add[i, r] = True
+                if cnt % log_every == 0 or cnt == len(tasks):
+                    _save_ck()
+                    el = time.perf_counter() - t0
+                    eta = el / cnt * (len(tasks) - cnt)
+                    print(f"[enrich] {cnt:5d}/{len(tasks)} | {el:6.1f}s | ETA {eta:6.1f}s", flush=True)
+        else:
+            old_env = {k: os.environ.get(k) for k in _THREAD_VARS}
+            for k in _THREAD_VARS:
+                os.environ[k] = "1"
+            try:
+                ctx = mp.get_context("spawn") if solver == "fft_pcg_gpu" else None
+                with ProcessPoolExecutor(max_workers=workers_i, mp_context=ctx) as ex:
+                    futs = [ex.submit(_rve_worker, t) for t in tasks]
+                    for cnt, f in enumerate(as_completed(futs), start=1):
+                        _, i, r, Cm = f.result()
+                        C_add_reps[i, r] = Cm
+                        done_add[i, r] = True
+                        if cnt % log_every == 0 or cnt == len(tasks):
+                            _save_ck()
+                            el = time.perf_counter() - t0
+                            eta = el / cnt * (len(tasks) - cnt)
+                            print(f"[enrich] {cnt:5d}/{len(tasks)} | {el:6.1f}s | ETA {eta:6.1f}s", flush=True)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+    _save_ck()
+
+    C_add = C_add_reps.mean(axis=1)
+    n0 = int(base["X_train"].shape[0])
+    reps0 = (
+        base["train_reps_per_point"].astype(np.int32)
+        if "train_reps_per_point" in base
+        else np.full(n0, int(base["C_train_reps"].shape[1]), dtype=np.int32)
+    )
+    payload = dict(base)
+    payload["X_train"] = np.vstack([base["X_train"], X_add])
+    payload["U_train"] = np.vstack([base["U_train"], U_add])
+    payload["C_train"] = np.vstack([base["C_train"], C_add])
+    payload["train_reps_per_point"] = np.concatenate([reps0, np.full(n_new, reps, dtype=np.int32)])
+    payload["C_enrich_reps"] = C_add_reps
+    payload["n_base_train"] = np.array(n0)
+    payload["n_enriched"] = np.array(n_new)
+
+    if float(rehomogenize_gap_smooth_cone) > 0.0:
+        sc_gap = float(rehomogenize_gap_smooth_cone)
+        th_all = payload["X_train"][:, 1:4]
+        gap_idx = np.flatnonzero(np.any((th_all > 0.25) & (th_all < 15.0), axis=1))
+        if abs(sc_val - sc_gap) < 1e-12:
+            # Newly added points were already solved with sc_val == sc_gap
+            gap_idx = gap_idx[gap_idx < n0]
+        if gap_idx.size > 0:
+            reps_g = max(2, min(reps, 2))
+            g_tasks = []
+            for ii, gi in enumerate(gap_idx):
+                for r in range(reps_g):
+                    rseed = int((8_000_009 + 137 * int(gi) + 19 * r + seed) % (2 ** 31 - 1))
+                    g_tasks.append((
+                        "gap", ii, r, float(payload["X_train"][gi, 0]),
+                        payload["X_train"][gi, 1:4].copy(), payload["U_train"][gi].copy(),
+                        rseed, resolution, wavenumber, leakage, E_void, tol, solver, sc_gap,
+                    ))
+            C_gap = np.zeros((gap_idx.size, reps_g, 6, 6), dtype=np.float64)
+            print(f"[enrich] re-homogenizing {gap_idx.size} in-gap (0.25<th<15) points x {reps_g} reps "
+                  f"with smooth_cone={sc_gap:.3f}", flush=True)
+            if workers_i <= 1:
+                for t in g_tasks:
+                    _, ii, r, Cm = _rve_worker(t)
+                    C_gap[ii, r] = Cm
+            else:
+                old_env = {k: os.environ.get(k) for k in _THREAD_VARS}
+                for k in _THREAD_VARS:
+                    os.environ[k] = "1"
+                try:
+                    ctx = mp.get_context("spawn") if solver == "fft_pcg_gpu" else None
+                    with ProcessPoolExecutor(max_workers=workers_i, mp_context=ctx) as ex:
+                        for f in as_completed([ex.submit(_rve_worker, t) for t in g_tasks]):
+                            _, ii, r, Cm = f.result()
+                            C_gap[ii, r] = Cm
+                finally:
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+            payload["C_train"][gap_idx] = C_gap.mean(axis=1)
+            payload["train_reps_per_point"][gap_idx] = reps_g
+            payload["smooth_cone_gap"] = np.array(sc_gap)
+
+    np.savez(out, **payload)
+    if ckpt.exists():
+        ckpt.unlink()
+    print(f"[enrich] saved {out} (n_train: {n0} -> {n0 + n_new}) in {time.perf_counter() - t0:.1f}s",
+          flush=True)
+    return payload
+
+
 # ============================================================================ train / eval
-def _select_and_fit(rho, th, U, C, hidden_grid, wd_grid, maxiter, seed, verbose=True):
+def _select_and_fit(
+    rho, th, U, C, hidden_grid, wd_grid, maxiter, seed, verbose=True,
+    arch: str = "local_residual_v2", symmetry_mode: str = "cubic_residual",
+    res_hidden: Tuple[int, int] = (32, 32), inv_loss_weight: float = 0.35,
+    res_wd_mult: float = 30.0, n_ensemble: int = 1, lcb_kappa: float = 0.0,
+    sample_weights: Optional[np.ndarray] = None, use_gpu: bool = False,
+):
     rng = np.random.default_rng(seed)
     idx = rng.permutation(rho.size)
     nv = max(8, int(0.15 * rho.size))
     va, tr = idx[:nv], idx[nv:]
+    sw_tr = sample_weights[tr] if sample_weights is not None else None
     best = None
-    for hidden in hidden_grid:
-        for wd in wd_grid:
-            m = SpinodoidSurrogate7D(hidden=hidden, seed=seed)
-            m.fit(rho[tr], th[tr], U[tr], C[tr], wd=wd, maxiter=maxiter, verbose=False)
-            e = m.evaluate(rho[va], th[va], U[va], C[va])["rel_mean"]
-            if verbose:
-                print(f"[s7d] select hidden={hidden} wd={wd:.0e}: val rel-Frob {100*e:.2f}%", flush=True)
-            if best is None or e < best[0]:
-                best = (e, hidden, wd)
-    m = SpinodoidSurrogate7D(hidden=best[1], seed=seed)
-    m.fit(rho, th, U, C, wd=best[2], maxiter=maxiter, verbose=verbose)
-    m.meta.update(hidden=list(best[1]), wd=best[2], val_rel_mean=best[0])
-    return m
+
+    def _make_one(hidden, mseed):
+        if arch == "local_residual_v2":
+            return LocalResidualSurrogate7D(
+                hidden=hidden, res_hidden=res_hidden, symmetry_mode=symmetry_mode, seed=mseed
+            )
+        return SpinodoidSurrogate7D(hidden=hidden, seed=mseed)
+
+    def _fit_one(m, r_i, t_i, u_i, c_i, wd, sw_i, verb):
+        if arch == "local_residual_v2":
+            return m.fit(
+                r_i, t_i, u_i, c_i, wd=wd, res_wd_mult=res_wd_mult,
+                inv_loss_weight=inv_loss_weight, maxiter=maxiter,
+                sample_weights=sw_i, use_gpu=use_gpu, verbose=verb,
+            )
+        return m.fit(r_i, t_i, u_i, c_i, wd=wd, maxiter=maxiter, verbose=verb)
+
+    if len(hidden_grid) == 1 and len(wd_grid) == 1:
+        val_rel = None
+        best_h, best_wd = hidden_grid[0], wd_grid[0]
+    else:
+        for hidden in hidden_grid:
+            for wd in wd_grid:
+                m = _make_one(hidden, seed)
+                _fit_one(m, rho[tr], th[tr], U[tr], C[tr], wd, sw_tr, False)
+                ev = m.evaluate(rho[va], th[va], U[va], C[va])
+                score = ev["rel_mean"] + (inv_loss_weight * ev.get("inv_rel_mean", 0.0) if arch == "local_residual_v2" else 0.0)
+                if verbose:
+                    inv_s = f" S-inv {100*ev['inv_rel_mean']:.2f}%" if "inv_rel_mean" in ev else ""
+                    print(f"[s7d] select arch={arch} hidden={hidden} wd={wd:.0e}: "
+                          f"val rel-Frob {100*ev['rel_mean']:.2f}%{inv_s}", flush=True)
+                if best is None or score < best[0]:
+                    best = (score, ev["rel_mean"], hidden, wd)
+        _, val_rel, best_h, best_wd = best
+    if int(n_ensemble) <= 1:
+        m = _make_one(best_h, seed)
+        _fit_one(m, rho, th, U, C, best_wd, sample_weights, verbose)
+        m.meta.update(hidden=list(best_h), wd=float(best_wd), val_rel_mean=None if val_rel is None else float(val_rel))
+        return m
+
+    members = []
+    K = int(n_ensemble)
+    for k in range(K):
+        mseed = int(seed + 101 * k + 7)
+        m = _make_one(best_h, mseed)
+        if K >= 3:
+            # 90% stratified subsampling gives honest epistemic uncertainty for LCB
+            sub_rng = np.random.default_rng(mseed + 999)
+            n_sub = max(int(0.90 * rho.size), min(rho.size, 16))
+            sub = sub_rng.choice(rho.size, size=n_sub, replace=False)
+            sw_sub = sample_weights[sub] if sample_weights is not None else None
+            _fit_one(m, rho[sub], th[sub], U[sub], C[sub], best_wd, sw_sub, verbose and k == 0)
+        else:
+            _fit_one(m, rho, th, U, C, best_wd, sample_weights, verbose and k == 0)
+        m.meta.update(hidden=list(best_h), wd=float(best_wd), val_rel_mean=None if val_rel is None else float(val_rel))
+        members.append(m)
+    ens = EnsembleSurrogate7D(
+        members=members, lcb_kappa=float(lcb_kappa),
+        meta=dict(
+            arch="ensemble_v1", member_arch=arch, symmetry_mode=symmetry_mode,
+            hidden=list(best_h), res_hidden=list(res_hidden), wd=float(best_wd),
+            res_wd_mult=float(res_wd_mult), inv_loss_weight=float(inv_loss_weight),
+            val_rel_mean=None if val_rel is None else float(val_rel),
+        ),
+    )
+    return ens
 
 
 def train_and_evaluate(db_path: str | Path = DEFAULT_DB7D_PATH,
                        out_model: str | Path = DEFAULT_SURROGATE7D_PATH,
                        report_dir: str | Path = DEFAULT_REPORT_DIR,
-                       hidden_grid=((64, 64), (96, 96)), wd_grid=(2e-7, 1e-6, 1e-5),
-                       maxiter: int = 5000, seed: int = 0, learning_curve: bool = True) -> Dict:
+                       hidden_grid=((64, 64), (96, 96)), wd_grid=(1e-6, 1e-5, 5e-5),
+                       maxiter: int = 4000, seed: int = 0, learning_curve: bool = True,
+                       arch: str = "local_residual_v2", symmetry_mode: str = "cubic_residual",
+                       res_hidden: Tuple[int, int] = (32, 32), inv_loss_weight: float = 0.20,
+                       res_wd_mult: float = 150.0, n_ensemble: int = 1, lcb_kappa: float = 0.0,
+                       use_gpu: bool = False) -> Dict:
     from .continuous_fea import DEFAULT_SURROGATE_PATH
     from .surrogate import SpinodoidSurrogate
 
-    d = np.load(db_path)
-    Xtr, Utr, Ctr = d["X_train"], d["U_train"], d["C_train"]
-    Xte, Ute, Cte, Cte_r = d["X_test"], d["U_test"], d["C_test"], d["C_test_reps"]
-    Cun = d["C_test_unrot"]
+    with np.load(db_path) as d:
+        Xtr, Utr, Ctr = d["X_train"].copy(), d["U_train"].copy(), d["C_train"].copy()
+        Xte, Ute, Cte, Cte_r = d["X_test"].copy(), d["U_test"].copy(), d["C_test"].copy(), d["C_test_reps"].copy()
+        Cun = d["C_test_unrot"].copy()
+        reps_per_pt = (
+            d["train_reps_per_point"].copy()
+            if "train_reps_per_point" in d.files
+            else np.full(Xtr.shape[0], int(d["C_train_reps"].shape[1]), dtype=np.int32)
+        )
+    # Weight samples mildly by sqrt(reps) so 4-rep active/low-rho points carry cleaner weight
+    sw_all = np.sqrt(np.maximum(reps_per_pt.astype(np.float64), 1.0))
+
     if Cte_r.shape[1] >= 2:
         h = Cte_r.shape[1] // 2
         truth_noise = rel_frob(Cte_r[:, :h].mean(1), Cte_r[:, h:].mean(1)) / 2.0
@@ -695,7 +1127,9 @@ def train_and_evaluate(db_path: str | Path = DEFAULT_DB7D_PATH,
 
     sur4 = SpinodoidSurrogate.load(DEFAULT_SURROGATE_PATH)
     C4 = sur4.predict(Xte[:, 0], Xte[:, 1], Xte[:, 2], Xte[:, 3])
-    err_4d = rel_frob(rotate_voigt_global(C4, Ute), Cte)
+    C4_rot = rotate_voigt_global(C4, Ute)
+    err_4d = rel_frob(C4_rot, Cte)
+    err_4d_inv = rel_frob(np.linalg.inv(C4_rot), np.linalg.inv(Cte))
     err_oracle = rel_frob(rotate_voigt_global(Cun, Ute), Cte)
 
     curve = []
@@ -704,83 +1138,164 @@ def train_and_evaluate(db_path: str | Path = DEFAULT_DB7D_PATH,
     sizes = [s for s in sizes if s <= n_full]
     model = None
     for s in sizes:
-        m = _select_and_fit(Xtr[:s, 0], Xtr[:s, 1:4], Utr[:s], Ctr[:s], hidden_grid, wd_grid,
-                            maxiter, seed, verbose=(s == n_full))
-        e = rel_frob(m.predict(Xte[:, 0], Xte[:, 1:4], Ute), Cte)
-        curve.append(dict(n_points=int(s), n_solves=int(s * d["C_train_reps"].shape[1]),
-                          mean=float(e.mean()), median=float(np.median(e)),
-                          p90=float(np.percentile(e, 90)), hidden=m.meta["hidden"], wd=m.meta["wd"]))
+        ens_s = n_ensemble if s == n_full else 1
+        m = _select_and_fit(
+            Xtr[:s, 0], Xtr[:s, 1:4], Utr[:s], Ctr[:s], hidden_grid, wd_grid,
+            maxiter, seed, verbose=(s == n_full),
+            arch=arch, symmetry_mode=symmetry_mode, res_hidden=res_hidden,
+            inv_loss_weight=inv_loss_weight, res_wd_mult=res_wd_mult,
+            n_ensemble=ens_s, lcb_kappa=lcb_kappa,
+            sample_weights=sw_all[:s], use_gpu=use_gpu,
+        )
+        C_s = m.predict(Xte[:, 0], Xte[:, 1:4], Ute)
+        e = rel_frob(C_s, Cte)
+        e_inv = rel_frob(np.linalg.inv(C_s), np.linalg.inv(Cte))
+        curve.append(dict(
+            n_points=int(s), n_solves=int(np.sum(reps_per_pt[:s])),
+            mean=float(e.mean()), median=float(np.median(e)),
+            p90=float(np.percentile(e, 90)), inv_mean=float(e_inv.mean()),
+            hidden=m.meta["hidden"], wd=m.meta["wd"],
+        ))
         print(f"[s7d] n_train={s:5d} | 7D test rel-Frob mean {100*e.mean():.2f}% "
-              f"median {100*np.median(e):.2f}% p90 {100*np.percentile(e, 90):.2f}%", flush=True)
+              f"median {100*np.median(e):.2f}% p90 {100*np.percentile(e, 90):.2f}% "
+              f"(S-inv {100*e_inv.mean():.2f}%)", flush=True)
         model = m
-    err_7d = rel_frob(model.predict(Xte[:, 0], Xte[:, 1:4], Ute), Cte)
 
-    # Global-rotation consistency: physics requires C(Q U) = Q * C(U)
+    C7_te = model.predict(Xte[:, 0], Xte[:, 1:4], Ute)
+    err_7d = rel_frob(C7_te, Cte)
+    err_7d_inv = rel_frob(np.linalg.inv(C7_te), np.linalg.inv(Cte))
+
+    # Global SO(3) rotation equivariance check: C(Q U) vs Q * C(U)
     rng = np.random.default_rng(seed + 11)
     Q = np.array([_haar_rotation(rng) for _ in range(Xte.shape[0])])
-    C_U = model.predict(Xte[:, 0], Xte[:, 1:4], Ute)
     C_QU = model.predict(Xte[:, 0], Xte[:, 1:4], Q @ Ute)
-    eqv = rel_frob(C_QU, rotate_voigt_global(C_U, Q))
+    eqv = rel_frob(C_QU, rotate_voigt_global(C7_te, Q))
 
-    model.meta.update(db=str(Path(db_path).name), n_train=int(n_full),
-                      test_rel_mean=float(err_7d.mean()))
+    # Lab cubic group O_lab equivariance check (24 proper cubic grid rotations)
+    G_lab = octahedral_group()
+    G_pick = G_lab[rng.integers(0, len(G_lab), size=Xte.shape[0])]
+    C_GU = model.predict(Xte[:, 0], Xte[:, 1:4], G_pick @ Ute)
+    eqv_cubic = rel_frob(C_GU, rotate_voigt_global(C7_te, G_pick))
+
+    model.meta.update(
+        db=str(Path(db_path).name), n_train=int(n_full),
+        test_rel_mean=float(err_7d.mean()), test_inv_rel_mean=float(err_7d_inv.mean()),
+    )
     model.save(out_model)
     report = dict(
+        arch=arch, symmetry_mode=symmetry_mode, n_ensemble=int(n_ensemble),
+        lcb_kappa=float(lcb_kappa), inv_loss_weight=float(inv_loss_weight),
         n_train=int(n_full), n_test=int(Xte.shape[0]),
         truth_noise_mean=truth_noise_mean,
-        surrogate7d=dict(mean=float(err_7d.mean()), median=float(np.median(err_7d)),
-                         p90=float(np.percentile(err_7d, 90)), max=float(err_7d.max())),
-        surrogate4d_rotated=dict(mean=float(err_4d.mean()), median=float(np.median(err_4d)),
-                                 p90=float(np.percentile(err_4d, 90)), max=float(err_4d.max())),
+        surrogate7d=dict(
+            mean=float(err_7d.mean()), median=float(np.median(err_7d)),
+            p90=float(np.percentile(err_7d, 90)), max=float(err_7d.max()),
+            inv_mean=float(err_7d_inv.mean()), inv_p90=float(np.percentile(err_7d_inv, 90)),
+        ),
+        surrogate4d_rotated=dict(
+            mean=float(err_4d.mean()), median=float(np.median(err_4d)),
+            p90=float(np.percentile(err_4d, 90)), max=float(err_4d.max()),
+            inv_mean=float(err_4d_inv.mean()),
+        ),
         oracle_rotation=dict(mean=float(err_oracle.mean()), median=float(np.median(err_oracle)),
                              p90=float(np.percentile(err_oracle, 90))),
         equivariance_violation=dict(mean=float(eqv.mean()), max=float(eqv.max())),
+        cubic_equivariance_violation=dict(mean=float(eqv_cubic.mean()), max=float(eqv_cubic.max())),
         learning_curve=curve, model=model.meta,
     )
     rd = Path(report_dir)
     rd.mkdir(parents=True, exist_ok=True)
     with open(rd / "train_report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
-    np.savez(rd / "test_errors.npz", err_7d=err_7d, err_4d=err_4d, err_oracle=err_oracle,
-             truth_noise=truth_noise, eqv=eqv, X_test=Xte)
+    np.savez(rd / "test_errors.npz", err_7d=err_7d, err_7d_inv=err_7d_inv, err_4d=err_4d,
+             err_oracle=err_oracle, truth_noise=truth_noise, eqv=eqv, eqv_cubic=eqv_cubic, X_test=Xte)
     tn_str = f"{100*truth_noise_mean:.2f}%" if truth_noise_mean is not None else "n/a"
     print(f"[s7d] held-out rotated test ({Xte.shape[0]} RVEs, {Cte_r.shape[1]}-realization truth noise "
           f"{tn_str}):\n"
-          f"      7D surrogate          : {100*err_7d.mean():.2f}% (median {100*np.median(err_7d):.2f}%)\n"
-          f"      4D surrogate + N^T C N: {100*err_4d.mean():.2f}% (median {100*np.median(err_4d):.2f}%)\n"
+          f"      7D surrogate          : {100*err_7d.mean():.2f}% (median {100*np.median(err_7d):.2f}%, "
+          f"p90 {100*np.percentile(err_7d, 90):.2f}%, S-inv {100*err_7d_inv.mean():.2f}%)\n"
+          f"      4D surrogate + N^T C N: {100*err_4d.mean():.2f}% (median {100*np.median(err_4d):.2f}%, "
+          f"S-inv {100*err_4d_inv.mean():.2f}%)\n"
           f"      oracle (homog. C0 rot): {100*err_oracle.mean():.2f}%\n"
-          f"      7D global-rotation equivariance violation: mean {100*eqv.mean():.2f}%, "
-          f"max {100*eqv.max():.2f}%\n[s7d] saved {out_model}", flush=True)
+          f"      SO(3) eqv violation   : mean {100*eqv.mean():.2f}%, max {100*eqv.max():.2f}%\n"
+          f"      O_lab cubic eqv viol  : mean {eqv_cubic.mean():.2e}, max {eqv_cubic.max():.2e}\n"
+          f"[s7d] saved {out_model}", flush=True)
     return report
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
+
     b = sub.add_parser("build")
     b.add_argument("--out", default=str(DEFAULT_DB7D_PATH))
     b.add_argument("--n-train", type=int, default=1000)
     b.add_argument("--n-test", type=int, default=64)
     b.add_argument("--train-reps", type=int, default=2)
+    b.add_argument("--low-rho-reps", type=int, default=None)
+    b.add_argument("--low-rho-cutoff", type=float, default=0.45)
     b.add_argument("--test-reps", type=int, default=4)
     b.add_argument("--resolution", type=int, default=32)
     b.add_argument("--wavenumber", type=float, default=5.5)
+    b.add_argument("--sampling", choices=["legacy", "opt_focused"], default="opt_focused")
+    b.add_argument("--smooth-cone", type=float, default=0.0)
+    b.add_argument("--solver", choices=["fft_pcg", "fft_pcg_gpu"], default="fft_pcg")
     b.add_argument("--workers", type=int, default=None)
     b.add_argument("--seed", type=int, default=2027)
+
+    e = sub.add_parser("enrich")
+    e.add_argument("--base-db", default=str(DEFAULT_DB7D_PATH))
+    e.add_argument("--from-npz", nargs="*", default=[])
+    e.add_argument("--out", required=True)
+    e.add_argument("--n-add", type=int, default=250)
+    e.add_argument("--n-extra-boundary", type=int, default=0)
+    e.add_argument("--anchor-rotations", type=int, default=0)
+    e.add_argument("--reps", type=int, default=4)
+    e.add_argument("--solver", choices=["fft_pcg", "fft_pcg_gpu"], default="fft_pcg_gpu")
+    e.add_argument("--uncertainty-model", default=None)
+    e.add_argument("--smooth-cone", type=float, default=None)
+    e.add_argument("--rehomogenize-gap-smooth-cone", type=float, default=0.0)
+    e.add_argument("--workers", type=int, default=None)
+    e.add_argument("--seed", type=int, default=3031)
+
     t = sub.add_parser("train")
     t.add_argument("--db", default=str(DEFAULT_DB7D_PATH))
     t.add_argument("--out", default=str(DEFAULT_SURROGATE7D_PATH))
     t.add_argument("--report-dir", default=str(DEFAULT_REPORT_DIR))
+    t.add_argument("--arch", choices=["local_residual_v2", "global_mlp_v1"], default="local_residual_v2")
+    t.add_argument("--symmetry", choices=["cubic_residual", "equivariant"], default="cubic_residual")
+    t.add_argument("--inv-loss-weight", type=float, default=0.20)
+    t.add_argument("--res-wd-mult", type=float, default=150.0)
+    t.add_argument("--ensemble", type=int, default=1)
+    t.add_argument("--lcb-kappa", type=float, default=0.0)
+    t.add_argument("--use-gpu", action="store_true")
     t.add_argument("--maxiter", type=int, default=4000)
+    t.add_argument("--seed", type=int, default=0)
     t.add_argument("--no-curve", action="store_true")
+
     args = p.parse_args()
     if args.cmd == "build":
         build_db7d(args.out, n_train=args.n_train, n_test=args.n_test, train_reps=args.train_reps,
                    test_reps=args.test_reps, resolution=args.resolution,
-                   wavenumber=args.wavenumber, workers=args.workers, seed=args.seed)
+                   wavenumber=args.wavenumber, workers=args.workers, seed=args.seed,
+                   solver=args.solver, low_rho_reps=args.low_rho_reps,
+                   low_rho_cutoff=args.low_rho_cutoff, sampling=args.sampling,
+                   smooth_cone=args.smooth_cone)
+    elif args.cmd == "enrich":
+        enrich_db7d_from_designs(
+            args.base_db, args.from_npz, args.out, n_add=args.n_add,
+            reps=args.reps, solver=args.solver, workers=args.workers, seed=args.seed,
+            uncertainty_model=args.uncertainty_model, n_extra_boundary=args.n_extra_boundary,
+            anchor_rotations=args.anchor_rotations, smooth_cone=args.smooth_cone,
+            rehomogenize_gap_smooth_cone=args.rehomogenize_gap_smooth_cone,
+        )
     else:
-        train_and_evaluate(args.db, args.out, args.report_dir, maxiter=args.maxiter,
-                           learning_curve=not args.no_curve)
+        train_and_evaluate(
+            args.db, args.out, args.report_dir, maxiter=args.maxiter, seed=args.seed,
+            learning_curve=not args.no_curve, arch=args.arch, symmetry_mode=args.symmetry,
+            inv_loss_weight=args.inv_loss_weight, res_wd_mult=args.res_wd_mult,
+            n_ensemble=args.ensemble, lcb_kappa=args.lcb_kappa, use_gpu=args.use_gpu,
+        )
 
 
 if __name__ == "__main__":

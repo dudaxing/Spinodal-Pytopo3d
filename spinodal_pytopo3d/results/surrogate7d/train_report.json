@@ -1,18 +1,26 @@
 {
-  "n_train": 1000,
+  "arch": "local_residual_v2",
+  "symmetry_mode": "cubic_residual",
+  "n_ensemble": 5,
+  "lcb_kappa": 0.0,
+  "inv_loss_weight": 0.2,
+  "n_train": 1480,
   "n_test": 64,
   "truth_noise_mean": 0.02130485689778614,
   "surrogate7d": {
-    "mean": 0.0410874485499363,
-    "median": 0.03352801831958768,
-    "p90": 0.08335480505209943,
-    "max": 0.12804317965967937
+    "mean": 0.03269031719931681,
+    "median": 0.02383239122294399,
+    "p90": 0.06584146916588846,
+    "max": 0.11167737194135903,
+    "inv_mean": 0.03091419357412896,
+    "inv_p90": 0.06058307903232303
   },
   "surrogate4d_rotated": {
     "mean": 0.03769875334105394,
-    "median": 0.029188994983486427,
+    "median": 0.02918899498348639,
     "p90": 0.06845519458714977,
-    "max": 0.0933908132796768
+    "max": 0.0933908132796768,
+    "inv_mean": 0.055535549815915033
   },
   "oracle_rotation": {
     "mean": 0.03535605368388034,
@@ -20,56 +28,49 @@
     "p90": 0.06859758755395806
   },
   "equivariance_violation": {
-    "mean": 0.03610881020284773,
-    "max": 0.11193387287860727
+    "mean": 0.012151262722231534,
+    "max": 0.04365327897287175
+  },
+  "cubic_equivariance_violation": {
+    "mean": 3.65415852126041e-17,
+    "max": 1.5341315916133104e-16
   },
   "learning_curve": [
     {
-      "n_points": 250,
-      "n_solves": 500,
-      "mean": 0.05402548096044166,
-      "median": 0.04356360019977007,
-      "p90": 0.10650442842823285,
-      "hidden": [
-        64,
-        64
-      ],
-      "wd": 1e-06
-    },
-    {
-      "n_points": 500,
-      "n_solves": 1000,
-      "mean": 0.04540844984526471,
-      "median": 0.040000880891512866,
-      "p90": 0.08594532696513622,
+      "n_points": 1480,
+      "n_solves": 3920,
+      "mean": 0.03269031719931681,
+      "median": 0.02383239122294399,
+      "p90": 0.06584146916588846,
+      "inv_mean": 0.03091419357412896,
       "hidden": [
         96,
         96
       ],
-      "wd": 1e-06
-    },
-    {
-      "n_points": 1000,
-      "n_solves": 2000,
-      "mean": 0.0410874485499363,
-      "median": 0.03352801831958768,
-      "p90": 0.08335480505209943,
-      "hidden": [
-        96,
-        96
-      ],
-      "wd": 2e-07
+      "wd": 1e-05
     }
   ],
   "model": {
+    "arch": "ensemble_v1",
+    "member_arch": "local_residual_v2",
+    "symmetry_mode": "cubic_residual",
     "hidden": [
       96,
       96
     ],
-    "wd": 2e-07,
-    "val_rel_mean": 0.057497142984197905,
-    "db": "spinodoid_db7d_n32.npz",
-    "n_train": 1000,
-    "test_rel_mean": 0.0410874485499363
+    "res_hidden": [
+      32,
+      32
+    ],
+    "wd": 1e-05,
+    "res_wd_mult": 180.0,
+    "inv_loss_weight": 0.2,
+    "val_rel_mean": null,
+    "n_members": 5,
+    "lcb_kappa": 0.0,
+    "db": "spinodoid_db7d_n32_v2.npz",
+    "n_train": 1480,
+    "test_rel_mean": 0.03269031719931681,
+    "test_inv_rel_mean": 0.03091419357412896
   }
 }

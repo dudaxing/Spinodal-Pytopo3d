@@ -155,7 +155,7 @@ def run(args):
         w_p = np.array([0.30, 0.22, 0.22, 0.13, 0.13])
         p_iters = tuple(max(8, int(round(n_cont * w))) for w in w_p)
         n_beta = max(30, args.maxiter - sum(p_iters))
-        beta_period = max(10, n_beta // 8)
+        beta_period = args.beta_period if args.beta_period is not None else max(10, n_beta // 8)
         base_kw = dict(
             volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
             optimize_density=not args.fixed_density,
@@ -163,9 +163,10 @@ def run(args):
             move_z=0.05, move_frac=0.05, move_theta_deg=args.move_theta,
             move_angle=0.25, Emin=1e-4,
             penal_steps=p_steps, penal_iters=p_iters,
-            beta0=1.0, beta_add=0.0, beta_growth=1.65, beta_period=beta_period, beta_max=25.0,
+            beta0=1.0, beta_add=0.0, beta_growth=1.65, beta_period=beta_period, beta_max=args.beta_max,
             angle_subiters=args.angle_subiters if args.angle_subiters is not None else 20,
             angle_period=25, angle_phase_iter=sum(p_iters),
+            angle_late_subiters=args.angle_late_subiters, angle_late_scale=args.angle_late_scale,
             orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
             passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
             max_stress=args.max_stress, stress_pnorm=args.stress_pnorm, stress_relax_q=args.stress_q,
@@ -178,7 +179,7 @@ def run(args):
         w_p = np.array([0.28, 0.22, 0.22, 0.14, 0.14])
         p_iters = tuple(max(5, int(round(n_cont * w))) for w in w_p)
         n_beta = max(20, args.maxiter - sum(p_iters))
-        beta_period = max(8, n_beta // 5)
+        beta_period = args.beta_period if args.beta_period is not None else max(8, n_beta // 5)
         base_kw = dict(
             volfrac=args.volfrac, rho_min=0.3, rho_max=0.7,
             optimize_density=not args.fixed_density,
@@ -186,9 +187,10 @@ def run(args):
             move_z=0.08, move_frac=0.05, move_theta_deg=args.move_theta,
             move_angle=0.25, Emin=1e-4,
             penal_steps=p_steps, penal_iters=p_iters,
-            beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=25.0,
+            beta0=1.0, beta_growth=2.0, beta_period=beta_period, beta_max=args.beta_max,
             angle_subiters=args.angle_subiters if args.angle_subiters is not None else 10,
             angle_period=25, angle_phase_iter=sum(p_iters),
+            angle_late_subiters=args.angle_late_subiters, angle_late_scale=args.angle_late_scale,
             orient_reg=args.orient_reg, orient_momentum=args.orient_momentum,
             passive_z=passive_z, passive_void=passive_void, passive_frac_value=passive_frac_value,
             max_stress=args.max_stress, stress_pnorm=args.stress_pnorm, stress_relax_q=args.stress_q,
@@ -208,6 +210,8 @@ def run(args):
         from spinodal_pytopo3d.surrogate7d import DEFAULT_SURROGATE7D_PATH
         s7_path = DEFAULT_SURROGATE7D_PATH if args.surrogate7d == "default" else args.surrogate7d
         fea = ContinuousSpinodoidFEA7D(nx, ny, nz, F, free, H, Hs, surrogate7d=s7_path, **fea_kwargs)
+        if args.lcb_kappa is not None and hasattr(fea.surrogate7d, "lcb_kappa"):
+            fea.surrogate7d.lcb_kappa = float(args.lcb_kappa)
         print(f"[cont] material model: 7D rotated-RVE surrogate ({s7_path})", flush=True)
     else:
         fea = ContinuousSpinodoidFEA(
@@ -390,6 +394,14 @@ def build_argparser():
     p.add_argument("--checkpoint-every", type=int, default=20, help="iterations between checkpoint saves")
     p.add_argument("--resume", action="store_true", help="resume from existing checkpoints in --checkpoint-dir")
     p.add_argument("--angle-subiters", type=int, default=None, help="override periodic SO(3) sub-iterations")
+    p.add_argument("--angle-late-subiters", type=int, default=0,
+                   help="gentle SO(3) refinement sub-iterations during the beta ramp")
+    p.add_argument("--angle-late-scale", type=float, default=0.35,
+                   help="step-size multiplier for late-stage SO(3) refinement")
+    p.add_argument("--lcb-kappa", type=float, default=None,
+                   help="override conservative LCB uncertainty multiplier on 7D ensemble surrogate")
+    p.add_argument("--beta-max", type=float, default=25.0, help="maximum Heaviside projection beta")
+    p.add_argument("--beta-period", type=int, default=None, help="override iterations between beta increases")
     p.add_argument("--orient-reg", type=float, default=0.0,
                    help="nematic SO(3) spatial orientation smoothness regularization weight (0=off)")
     p.add_argument("--orient-momentum", type=float, default=0.0,

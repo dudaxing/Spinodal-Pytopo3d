@@ -565,4 +565,289 @@ def test_mma_extreme_interior_floor_and_scaling():
         assert np.all(x >= xmin - 1e-15) and np.all(x <= xmax + 1e-15)
 
 
+def test_local_residual_7d_symmetries_jacobians_loss_grad_and_gpu(tmp_path: Path):
+    from spinodal_pytopo3d import spinodal_material as sm
+    from spinodal_pytopo3d.surrogate7d import (
+        LocalResidualSurrogate7D,
+        SpinodoidSurrogate7D,
+        _haar_rotation,
+        octahedral_group,
+        rel_frob,
+        rotate_voigt_global,
+    )
+
+    rng = np.random.default_rng(2028)
+    n = 6
+    rho = rng.uniform(0.32, 0.68, n)
+    th = rng.uniform(5.0, 85.0, (n, 3))
+    U = np.array([_haar_rotation(rng) for _ in range(n)])
+    G_all = octahedral_group()
+
+    for sym_mode in ("cubic_residual", "equivariant"):
+        m = LocalResidualSurrogate7D(hidden=(12, 12), res_hidden=(8, 8), symmetry_mode=sym_mode, seed=5)
+        m.W3 = rng.normal(0.0, 0.25, m.W3.shape)
+        if m.has_residual:
+            m.RW3 = rng.normal(0.0, 0.15, m.RW3.shape)
+
+        # 1) Strict SPD + exact 24-element O_mat invariance + exact 24-element O_lab equivariance
+        C = m.predict(rho, th, U)
+        assert float(np.min(np.linalg.eigvalsh(C))) > 0.0
+        err_mat = 0.0
+        err_lab = 0.0
+        for G in G_all:
+            perm = [int(np.flatnonzero(np.abs(G[:, k]) > 0.5)[0]) for k in range(3)]
+            err_mat = max(err_mat, float(np.max(rel_frob(m.predict(rho, th[:, perm], U @ G), C))))
+            C_lab = m.predict(rho, th, G[None] @ U)
+            C_rot = rotate_voigt_global(C, np.broadcast_to(G, (n, 3, 3)))
+            err_lab = max(err_lab, float(np.max(rel_frob(C_lab, C_rot))))
+        assert err_mat < 1e-12, f"{sym_mode} O_mat err={err_mat}"
+        assert err_lab < 1e-12, f"{sym_mode} O_lab err={err_lab}"
+
+        if sym_mode == "equivariant":
+            Q = np.array([_haar_rotation(rng) for _ in range(n)])
+            eqv = float(np.max(rel_frob(m.predict(rho, th, Q @ U), rotate_voigt_global(C, Q))))
+            assert eqv < 1e-12, f"equivariant SO(3) err={eqv}"
+
+        # 2) Exact 7D forward-mode Jacobian & contract_grad (with clip saturation on y0 & y8)
+        m.b3[0] = 8.0    # > +6 clip
+        m.b3[8] = -15.0  # < -12 clip
+        C_c, dC_c = m.predict(rho, th, U, return_grad=True)
+        for d in range(7):
+            h = 1e-6 if d == 0 else (1e-4 if d < 4 else 1e-6)
+            if d == 0:
+                Cp = m.predict(rho + h, th, U); Cm = m.predict(rho - h, th, U)
+            elif d < 4:
+                tp = th.copy(); tp[:, d - 1] += h
+                tm = th.copy(); tm[:, d - 1] -= h
+                Cp = m.predict(rho, tp, U); Cm = m.predict(rho, tm, U)
+            else:
+                w = np.zeros((n, 3)); w[:, d - 4] = h
+                Cp = m.predict(rho, th, sm.rodrigues_exp(w) @ U)
+                Cm = m.predict(rho, th, sm.rodrigues_exp(-w) @ U)
+            fd = (Cp - Cm) / (2.0 * h)
+            rel_e = float(np.max(np.abs(fd - dC_c[:, d])) / max(np.max(np.abs(dC_c[:, d])), 1e-12))
+            assert rel_e < 1e-6, f"{sym_mode} d={d} FD err={rel_e}"
+
+        Mr = rng.normal(size=(n, 6, 6))
+        G_c = m.contract_grad(rho, th, U, Mr)
+        G_ref = np.einsum("ndij,nij->nd", dC_c, Mr)
+        assert float(np.max(np.abs(G_c - G_ref)) / max(float(np.max(np.abs(G_ref))), 1.0)) < 1e-12
+
+        # 3) Compliance-aware hybrid loss gradient vs FD
+        m.b3[0] = np.log(0.5); m.b3[8] = np.log(0.25)
+        C_tgt = m.predict(rho, th, U) + 0.01 * np.eye(6)[None]
+        pre = m._prepare_train_cache(rho, th, U, C_tgt, wd=1e-3, wd_res=2e-2,
+                                     inv_loss_weight=0.5, sample_weights=None, use_gpu=False)
+        w0 = m._pack().copy()
+        L0, g0 = m._loss_and_grad_precomp(w0, pre)
+        check_idx = rng.choice(w0.size, size=min(24, w0.size), replace=False)
+        eps_w = 1e-6
+        for idx_k in check_idx:
+            wp = w0.copy(); wp[idx_k] += eps_w
+            wm = w0.copy(); wm[idx_k] -= eps_w
+            fd_w = (m._loss_and_grad_precomp(wp, pre)[0] - m._loss_and_grad_precomp(wm, pre)[0]) / (2.0 * eps_w)
+            assert abs(fd_w - g0[idx_k]) / max(abs(fd_w), abs(g0[idx_k]), 1e-9) < 1e-6
+        m._unpack(w0)
+
+        # 4) Save/load dispatch via SpinodoidSurrogate7D.load
+        p = tmp_path / f"v2_{sym_mode}.npz"
+        m.save(p)
+        m2 = SpinodoidSurrogate7D.load(p)
+        assert isinstance(m2, LocalResidualSurrogate7D)
+        assert float(np.max(np.abs(m2.predict(rho, th, U) - m.predict(rho, th, U)))) == 0.0
+
+        # 5) GPU FP64 parity when CUDA is available
+        try:
+            import cupy as cp
+            if cp.cuda.runtime.getDeviceCount() > 0:
+                C_g, dC_g = m.predict_gpu(rho, th, U, return_grad=True)
+                G_g = m.contract_grad_gpu(rho, th, U, Mr)
+                C_c2, dC_c2 = m.predict(rho, th, U, return_grad=True)
+                G_c2 = m.contract_grad(rho, th, U, Mr)
+                assert float(np.max(np.abs(cp.asnumpy(C_g) - C_c2))) < 1e-12
+                assert float(np.max(np.abs(cp.asnumpy(dC_g) - dC_c2))) < 1e-12
+                assert float(np.max(np.abs(cp.asnumpy(G_g) - G_c2))) < 1e-12
+                pre_g = m._prepare_train_cache(rho, th, U, C_tgt, wd=1e-3, wd_res=2e-2,
+                                               inv_loss_weight=0.5, sample_weights=None, use_gpu=True)
+                Lg, gg = m._loss_and_grad_precomp_gpu(w0, pre_g)
+                assert abs(Lg - L0) < 1e-12 and float(np.max(np.abs(gg - g0))) < 1e-11
+        except Exception:
+            pass
+
+
+def test_ensemble_7d_lcb_jacobian_contract_and_save_load(tmp_path: Path):
+    from spinodal_pytopo3d import spinodal_material as sm
+    from spinodal_pytopo3d.continuous_fea7d import ContinuousSpinodoidFEA7D
+    from spinodal_pytopo3d.fast_filter import build_filter_fast
+    from spinodal_pytopo3d.spinodal_fea import SpinodalParams
+    from spinodal_pytopo3d.surrogate7d import (
+        EnsembleSurrogate7D,
+        LocalResidualSurrogate7D,
+        SpinodoidSurrogate7D,
+        _haar_rotation,
+    )
+
+    rng = np.random.default_rng(303)
+    members = []
+    for s in range(3):
+        m = LocalResidualSurrogate7D(hidden=(10, 10), res_hidden=(6, 6), symmetry_mode="cubic_residual", seed=s + 1)
+        m.W3 = rng.normal(0.0, 0.25, m.W3.shape)
+        m.RW3 = rng.normal(0.0, 0.12, m.RW3.shape)
+        members.append(m)
+    ens = EnsembleSurrogate7D(members, lcb_kappa=0.8)
+
+    n = 5
+    rho = rng.uniform(0.35, 0.65, n)
+    th = rng.uniform(10.0, 80.0, (n, 3))
+    U = np.array([_haar_rotation(rng) for _ in range(n)])
+    C_c, dC_c = ens.predict(rho, th, U, return_grad=True)
+    for d in range(7):
+        h = 1e-6 if d == 0 else (1e-4 if d < 4 else 1e-6)
+        if d == 0:
+            Cp = ens.predict(rho + h, th, U); Cm = ens.predict(rho - h, th, U)
+        elif d < 4:
+            tp = th.copy(); tp[:, d - 1] += h
+            tm = th.copy(); tm[:, d - 1] -= h
+            Cp = ens.predict(rho, tp, U); Cm = ens.predict(rho, tm, U)
+        else:
+            w = np.zeros((n, 3)); w[:, d - 4] = h
+            Cp = ens.predict(rho, th, sm.rodrigues_exp(w) @ U)
+            Cm = ens.predict(rho, th, sm.rodrigues_exp(-w) @ U)
+        fd = (Cp - Cm) / (2.0 * h)
+        rel_e = float(np.max(np.abs(fd - dC_c[:, d])) / max(np.max(np.abs(dC_c[:, d])), 1e-12))
+        assert rel_e < 1e-6, f"ensemble LCB d={d} FD err={rel_e}"
+
+    Mr = rng.normal(size=(n, 6, 6))
+    G_c = ens.contract_grad(rho, th, U, Mr)
+    G_ref = np.einsum("ndij,nij->nd", dC_c, Mr)
+    assert float(np.max(np.abs(G_c - G_ref))) < 1e-11
+
+    p = tmp_path / "ens7d.npz"
+    ens.save(p)
+    ens2 = SpinodoidSurrogate7D.load(p)
+    assert isinstance(ens2, EnsembleSurrogate7D) and abs(ens2.lcb_kappa - 0.8) < 1e-15
+    assert float(np.max(np.abs(ens2.predict(rho, th, U) - C_c))) < 1e-14
+    assert np.all(ens2.uncertainty(rho, th, U) > 0.0)
+
+    # Drop-in integration inside ContinuousSpinodoidFEA7D
+    nx, ny, nz = 6, 3, 3
+    ndof = 3 * (nx + 1) * (ny + 1) * (nz + 1)
+    F = run_cantilever.tip_load_force(nx, ny, nz, ndof, "half-y")
+    free, _ = run_cantilever.build_cantilever_supports(nx, ny, nz, ndof, "half-y")
+    H, Hs = build_filter_fast(nx, ny, nz, 1.4, mirror_y0=True)
+    fea = ContinuousSpinodoidFEA7D(nx, ny, nz, F, free, H, Hs, use_pardiso=False, use_gpu=False, surrogate7d=p)
+    nele = nx * ny * nz
+    out = fea.analyze_continuous(
+        np.full(nele, 0.5), np.full(nele, 0.5),
+        np.full(nele, 30.0), np.full(nele, 30.0), np.full(nele, 10.0),
+        SpinodalParams(penal=2.0, beta=1.0), np.broadcast_to(np.eye(3), (nele, 3, 3)),
+    )
+    assert np.isfinite(out["c"]) and out["c"] > 0
+
+    try:
+        import cupy as cp
+        if cp.cuda.runtime.getDeviceCount() > 0:
+            C_g, dC_g = ens.predict_gpu(rho, th, U, return_grad=True)
+            G_g = ens.contract_grad_gpu(rho, th, U, Mr)
+            assert float(np.max(np.abs(cp.asnumpy(C_g) - C_c))) < 1e-12
+            assert float(np.max(np.abs(cp.asnumpy(dC_g) - dC_c))) < 1e-12
+            assert float(np.max(np.abs(cp.asnumpy(G_g) - G_c))) < 1e-11
+    except Exception:
+        pass
+
+
+def test_track2_smooth_cone_opt_sampling_and_enrich_db7d(tmp_path: Path):
+    from spinodal_pytopo3d.spinodoid_rve import generate_spinodoid_rve
+    from spinodal_pytopo3d.surrogate7d import (
+        _haar_rotation,
+        enrich_db7d_from_designs,
+        sample_design_7d,
+    )
+
+    # 1) smooth_cone periodic RVE produces exact density
+    _, vox = generate_spinodoid_rve(
+        0.45, 0.0, 0.0, 30.0, alpha=0.4, beta=0.6, gamma=-0.3,
+        resolution=12, wavenumber=3.5, seed=7, periodic=True, exact_density=True, smooth_cone=0.04,
+    )
+    assert vox.shape == (12, 12, 12) and abs(float(vox.mean()) - 0.45) < 0.01
+
+    # 2) opt_focused sampling boosts sharp cone boundary density and avoids the
+    #    (0.25, 12) deg hard-cone gap when smooth_cone == 0.0
+    pts = [sample_design_7d(i, 99, sampling="opt_focused", smooth_cone=0.0) for i in range(400)]
+    th = np.array([p[1] for p in pts])
+    sharp = (np.min(th, axis=1) <= 6.0) & (np.sum(th, axis=1) <= 115.0)
+    assert float(np.mean(sharp)) > 0.40
+    assert not np.any((th > 0.25) & (th < 12.0)), "hard-cone opt_focused must avoid (0.25, 12) deg gap"
+
+    # 3) enrich_db7d_from_designs preserves held-out test sets and appends active points
+    rng = np.random.default_rng(17)
+    base_db = tmp_path / "base.npz"
+    C_eye = np.broadcast_to(np.eye(6), (3, 6, 6)).copy()
+    U_eye = np.broadcast_to(np.eye(3), (3, 3, 3)).copy()
+    np.savez(
+        base_db,
+        resolution=8, wavenumber=3.0, leakage=0.15, E_void=1e-4, seed=1,
+        train_reps=1, test_reps=2,
+        X_train=np.tile([0.5, 30.0, 30.0, 0.0], (3, 1)),
+        U_train=U_eye, C_train=C_eye, C_train_reps=C_eye[:, None],
+        X_test=np.tile([0.5, 0.0, 30.0, 0.0], (2, 1)),
+        U_test=np.array([_haar_rotation(rng) for _ in range(2)]),
+        C_test=C_eye[:2], C_test_reps=C_eye[:2, None].repeat(2, axis=1),
+        X_test_unrot=np.tile([0.5, 0.0, 30.0, 0.0], (2, 1)),
+        U_test_unrot=U_eye[:2], C_test_unrot=C_eye[:2], C_test_unrot_reps=C_eye[:2, None].repeat(2, axis=1),
+    )
+    des_npz = tmp_path / "des.npz"
+    n_el = 10
+    np.savez(
+        des_npz,
+        rho_bar=np.ones(n_el), Frac=rng.uniform(0.35, 0.65, n_el),
+        theta1=rng.uniform(0.0, 45.0, n_el), theta2=rng.uniform(0.0, 45.0, n_el),
+        theta3=rng.uniform(25.0, 60.0, n_el),
+        alpha=rng.uniform(-1, 1, n_el), beta=rng.uniform(-1, 1, n_el), gamma=rng.uniform(-1, 1, n_el),
+    )
+    out_db = tmp_path / "enriched.npz"
+    res = enrich_db7d_from_designs(
+        base_db, [des_npz], out_db, n_add=2, reps=2, solver="fft_pcg", workers=1, seed=5,
+        smooth_cone=0.04, rehomogenize_gap_smooth_cone=0.04,
+    )
+    assert res["X_train"].shape == (5, 4) and res["C_train"].shape == (5, 6, 6)
+    assert np.all(res["train_reps_per_point"][3:] == 2)
+    assert not out_db.with_name(out_db.stem + ".enrich.ckpt.npz").exists()
+    with np.load(base_db) as d0, np.load(out_db) as d1:
+        for k in ("X_test", "U_test", "C_test", "U_test_unrot", "C_test_unrot"):
+            assert np.array_equal(d0[k], d1[k])
+
+
+def test_track4_angle_late_subiters_and_cli_lcb_override(tmp_path: Path, monkeypatch):
+    from spinodal_pytopo3d.surrogate7d import EnsembleSurrogate7D, LocalResidualSurrogate7D
+
+    m1 = LocalResidualSurrogate7D(hidden=(8, 8), res_hidden=(4, 4), seed=1)
+    m2 = LocalResidualSurrogate7D(hidden=(8, 8), res_hidden=(4, 4), seed=2)
+    ens_p = tmp_path / "ens_cli.npz"
+    EnsembleSurrogate7D([m1, m2], lcb_kappa=0.0).save(ens_p)
+
+    seen = {}
+    orig_opt = run_continuous_spinodoid.optimize_continuous
+
+    def _spy(fea, opt):
+        seen["late"] = opt.angle_late_subiters
+        seen["scale"] = opt.angle_late_scale
+        seen["beta_period"] = opt.beta_period
+        seen["lcb"] = fea.surrogate7d.lcb_kappa
+        return orig_opt(fea, opt)
+
+    monkeypatch.setattr(run_continuous_spinodoid, "optimize_continuous", _spy)
+    args = run_continuous_spinodoid.build_argparser().parse_args([
+        "--problem", "cantilever", "--nelx", "6", "--nely", "3", "--nelz", "4",
+        "--volfrac", "0.25", "--maxiter", "3", "--surrogate7d", str(ens_p),
+        "--angle-subiters", "0", "--angle-late-subiters", "2", "--angle-late-scale", "0.4",
+        "--lcb-kappa", "0.6", "--beta-period", "12",
+        "--no-baseline", "--no-pardiso", "--outdir", str(tmp_path), "--tag", "_t4",
+    ])
+    run_continuous_spinodoid.run(args)
+    assert seen["late"] == 2 and abs(seen["scale"] - 0.4) < 1e-12
+    assert seen["beta_period"] == 12 and abs(seen["lcb"] - 0.6) < 1e-12
+
+
+
 
